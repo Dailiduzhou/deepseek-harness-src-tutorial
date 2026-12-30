@@ -120,9 +120,9 @@ LLM API 有一条非常严格的协议约束：**只要 `assistant` 消息里发
 ```
 
 顺着这 16 行把我们的例子代入进去：
-- **`call_1`（读文件）**进来后，`tools/pre-execute` 拦截链默认返回 `{ kind: 'allow' }`，跳过审批、再过一遍 `checkGuards` 也没被拒，函数末尾就会返回 `{ kind: 'dispatch', exec }`——意思是告诉调度器：“准入通过，可以放进并发池跑真正的工具体了。”
+- **`call_1`（读文件）** 进来后，`tools/pre-execute` 拦截链默认返回 `{ kind: 'allow' }`，跳过审批、再过一遍 `checkGuards` 也没被拒，函数末尾就会返回 `{ kind: 'dispatch', exec }`——意思是告诉调度器：“准入通过，可以放进并发池跑真正的工具体了。”
 - 如果某条调用在拦截门里被取消（第 322–327 行）或在 `checkGuards` 被拒（第 328 行之后包装成错误结果），`prepare` 会直接返回 `{ kind: 'post-result', exec, result }`，完全跳过工具体执行，直接等待按序落盘。
-- **`call_2`（跑 shell 命令）**则在第 314 行被权限规则拦下，拦截链返回 `{ kind: 'ask', ... }`，于是第 319 行停下来调用 `this.serviceAsk(exec, gate)`，把流程交给了审批服务。
+- **`call_2`（跑 shell 命令）** 则在第 314 行被权限规则拦下，拦截链返回 `{ kind: 'ask', ... }`，于是第 319 行停下来调用 `this.serviceAsk(exec, gate)`，把流程交给了审批服务。
 
 ---
 

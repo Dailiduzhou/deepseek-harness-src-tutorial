@@ -53,11 +53,19 @@
 
 ## 2.3 落到 DeepSeek Harness 源码里怎么实现
 
-全景图清楚了，我们把 DeepSeek Harness 中对应的实现拆成四小段，逐段对照着看。
+全景图已经搭好，现在我们用一个连贯的三幕小场景，**按发一次请求的真实先后顺序**，把 DeepSeek Harness 的源码拆成四小段跟拍到底：
 
-### 2.3.1 收窄 `agent/request`：只允许调整控制参数，锁死模型身份
+> - **第 1 步（全新对话）**：刚启动会话，带着 3 个工具第一次发请求；
+> - **第 2 步（正常续跑）**：工具配置和历史视图都没变，只是日志末尾多了一条工具结果；
+> - **第 3 步（重启恢复）**：进程意外重启后重新加载这份日志，且恢复前刚做过一次历史压缩或增删了工具。
 
-每一步发请求前，主循环先调用 `prepareRequest` 准备本次的模型配置。注意看它如何把 `agent/request` 拦截链限制在安全范围内（`packages/core/agent-loop/src/agent.ts:628-645`）：
+下面顺着每一步真正执行的顺序，看请求是怎么一步步被锁成“日志纯函数”的。
+
+---
+
+### 2.3.1 准备配置：`prepareRequest` 把 `agent/request` 锁死在“只调参数”
+
+每一步正式构造请求前，主循环先调用 `prepareRequest` 敲定本次调用的模型与采样参数。这里也是旧扩展钩子 `agent/request` 唯一还能触碰的地方（`packages/core/agent-loop/src/agent.ts:628-645`）：
 
 ```ts
 # packages/core/agent-loop/src/agent.ts:628-645
@@ -81,13 +89,15 @@
   645      }
 ```
 
-拆开看这 18 行：
-- **第 629-634 行**：一旦当前进程记过一次 `request/header`，后续步骤的控制参数种子直接从 `session.requestHeader()` 读回，并克隆后冻结再交给 `agent/request`——它根本拿不到 `messages`，只能看到配置对象；
-- **第 640-645 行**：即便某个监听器返回了篡改过 `provider`、`model` 或 `reasoningEffort` 的新配置对象，这里也会当场抛错拒绝。目前 `agent/request` 本身也已标为 `@deprecated`，插件想往上下文加内容必须走步前钩子或正规日志事件。
+把这 18 行和 2.1 节的隐患对照着看，每一句都在堵后门：
+- **从日志里续接参数（第 629–634 行）**：第 1 步还没记过请求头，所以只从构造参数 `this.options.maxTokens` 起步；到了第 2 步，控制参数直接从 `session.requestHeader()` 折叠出的历史快照里读回，克隆后再冻结成 `seedConfig` 交给 `agent/request`——注意传进去的根本没有 `messages`，拦截器想偷偷改消息都拿不到引用；
+- **锁死模型身份（第 640–645 行）**：如果某个插件返回了一个新对象、试图在半路偷换 `provider`、`model` 或 `reasoningEffort`，这里会当场抛错拦截，强制要求模型切换必须在步前显式完成。目前 `agent/request` 本身也已标为 `@deprecated`，插件想往对话里加内容必须走步前钩子或正规事件写入日志。
 
-### 2.3.2 落盘 `request/header`：四种记录时机与基线去重
+---
 
-参数就绪、本步的新用户消息也全部落盘后，主循环进入 `buildRequest`。第一件事就是把本次实际要用的配置和工具 schema 整理成规范化的 `header`，再和日志里折叠出的基线 `baseline` 对比（`packages/core/agent-loop/src/agent.ts:670-696`）：
+### 2.3.2 记录请求头：`buildRequest` 如何判断什么时候落盘 `request/header`
+
+配置敲定、本步的新用户消息也已写入日志后，主循环进入 `buildRequest`。发请求前最核心的动作，是把本次实际要用的模型配置、适配器默认项和工具 schema 规范化成一份 `header`，再和日志里折叠出的基线 `baseline` 做比对（`packages/core/agent-loop/src/agent.ts:670-696`）：
 
 ```ts
 # packages/core/agent-loop/src/agent.ts:670-696
@@ -120,45 +130,21 @@
   696      }
 ```
 
-这里的 `if / else if` 清晰地分出了四种落盘原因（`reason`）：
-- **`initial` / `resume`**（第 680-687 行）：当前进程实例第一次发请求。如果日志里此前从未有过基线，记 `initial`；如果日志里已经有过历史基线，说明这是一次重启恢复，记 `resume`；
-- **`change`**（第 688-693 行）：配置或工具定义发生了变化（`!headerEquals(baseline, header)`），记录新的全量快照；
-- **`series`**（第 694-696 行）：配置和工具一字未变，但底层消息视图换代了（`startsSeries` 为真，例如刚刚做过历史压缩），仍然落盘标记这里开启了新的请求系列；
-- 如果这几个条件全都不满足，就说明沿用上一个基线即可，不写冗余事件。
+把我们开头设定的三幕场景代入这段 `if / else if`，四种 `reason` 立刻活了起来：
+- **第 1 步（全新对话）**：`this.requestHeaderLogged` 为假，日志里也还没有任何历史 `baseline`，于是第 682 行写入 `reason: 'initial'` 的首份完整快照，并把 `requestHeaderLogged` 置真；
+- **第 2 步（正常续跑）**：`requestHeaderLogged` 为真，`headerEquals(baseline, header)` 相等，且 `startsSeries` 为假——三个分支全部跳过，零冗余落盘；
+- **第 3 步（重启恢复，或中途增删了工具 / 做过压缩）**：
+  - 进程刚重启后的第一步，`requestHeaderLogged` 重新为假，但日志里已经有旧 `baseline`，于是自动记下 `reason: 'resume'`（若重启后第一步前刚做过压缩，还会顺带标上 `startsSeries: true`）；
+  - 如果运行中途增删了工具或改了采样参数，`!headerEquals(baseline, header)` 触发 `reason: 'change'`；
+  - 如果配置和工具一字没变，仅仅是底层消息视图换代了（`startsSeries` 为真），第 695 行仍会落盘 `reason: 'series'`，告诉重放器这里开启了一段新的消息序列。
 
-紧接着（`agent.ts:697-711`），如果 `baseline` 与新 `header` 的工具名集合有增删，还会追加一条 `developer/message` 显式把工具增减记录进对话轨迹，并用 `headerSeq` 指回刚写好的那条 `request/header`。
+紧跟在这段之后（`agent.ts:697-711`），只要发现新旧工具名列表有增删，还会顺手追加一条 `developer/message` 写明新增或移除了哪些工具，并用 `headerSeq` 指向刚刚落盘的 `request/header`，让模型也能从对话轨迹里直接察觉工具变化。
 
-### 2.3.3 派生消息并全部冻结
+---
 
-在 `buildRequest` 的收尾（`packages/core/agent-loop/src/agent.ts:731-748`），把 `header`、从日志派生的 `boundaryMessages` 和整个 `request` 依次封死：
+### 2.3.3 派生消息与增量缓存：`session.deriveMessages()`
 
-```ts
-# packages/core/agent-loop/src/agent.ts:731-748
-  731      // canonicalHeader is shallow; append logs a detached snapshot, not these local values.
-  732      deepFreeze(header)
-  733      const boundaryMessages = session.deriveMessages()
-  734      for (const message of boundaryMessages) {
-  735        if (this.frozenMessages.has(message)) continue
-  736        deepFreeze(message)
-  737        this.frozenMessages.add(message)
-  738      }
-  739      Object.freeze(boundaryMessages)
-  740      const request = markAgentLoopRequest(Object.freeze({
-  741        ...header.config,
-  742        messages: boundaryMessages,
-  743        toolHistory: session.toolHistory(),
-  744        ...header.tools !== undefined ? { tools: header.tools } : {},
-  745        sessionId: this.session.id,
-  746        signal,
-  747      }))
-  748      return request
-```
-
-注意第 735 行的小优化：`this.frozenMessages` 记录已经冻结过的消息引用，避免每一步都对前面几百条老消息重复执行递归 `deepFreeze`。而在 `Session` 一侧，读取 `requestHeader()` 时同样在返回前调用了 `deepFreeze`（`session-store/src/index.ts:520-527`），确保调用方拿到基线引用后也无法原地篡改。
-
-### 2.3.4 增量缓存的消息派生：`deriveMessages()`
-
-最后看 `session.deriveMessages()` 是如何在“纯函数派生”和“不重复翻译历史”之间取得平衡的（`packages/core/session-store/src/index.ts:582-603`）：
+请求头已经记进日志，下一步就要把日志里的历史消息组装成 `messages` 数组——这正是 `buildRequest` 紧接着要调用的 `session.deriveMessages()`（`packages/core/session-store/src/index.ts:582-603`）：
 
 ```ts
 # packages/core/session-store/src/index.ts:582-603
@@ -186,10 +172,43 @@
   603    }
 ```
 
-读懂这 20 行就能明白缓存是如何工作的：
-- 正常对话不断往后追加时，`surface.contentGeneration` 保持不变，`for` 循环只扫描上次没处理过的新节点 `nodes.slice(this.derivedNodes)`；
-- 某些特殊事件（比如触发 `max-tokens` 但没输出任何内容、只带了用量统计的 `assistant/message`）会派生为 `null`，第 599 行自动跳过，不让空消息污染模型输入；
-- 第 602 行返回一个浅拷贝数组 `[...this.derived]`，配合外层的 `Object.freeze`，既保护了内部缓存数组，又复用了每条已经冻结的消息对象。
+回看第 2 步和第 3 步在这里的差异，就能理解这 22 行是怎么兼顾“纯函数语义”与“长会话性能”的：
+- **第 2 步（普通追加）**：`surface.contentGeneration` 和上次一模一样，缓存不清空，`nodes.slice(this.derivedNodes)` 只把刚刚新追加的那一两条事件翻译成 `Message` 推入 `this.derived`，前面几十步的消息一概复用；
+- **第 3 步（历史被压缩改写）**：底层视图的版本号 `contentGeneration` 递增了，第 586–590 行立刻把 `derived` 清空、游标 `derivedNodes` 归零，整表按新视图重算一遍；
+- 另外注意第 596–599 行的一个小细节：像触发 `max-tokens` 却没有正文、只记录了 token 用量的 `assistant/message`，翻译出来是 `null`，这里会自动过滤掉，避免把空消息发给模型。最后第 602 行返回浅拷贝 `[...this.derived]`，把内部缓存数组隔离开。
+
+---
+
+### 2.3.4 封口出厂：`buildRequest` 对整份请求深度冻结
+
+拿到 `deriveMessages()` 返回的消息列表后，在把请求交出去发给大模型前的最后一刻，`buildRequest` 把整份请求从里到外全部冻结（`packages/core/agent-loop/src/agent.ts:731-748`）：
+
+```ts
+# packages/core/agent-loop/src/agent.ts:731-748
+  731      // canonicalHeader is shallow; append logs a detached snapshot, not these local values.
+  732      deepFreeze(header)
+  733      const boundaryMessages = session.deriveMessages()
+  734      for (const message of boundaryMessages) {
+  735        if (this.frozenMessages.has(message)) continue
+  736        deepFreeze(message)
+  737        this.frozenMessages.add(message)
+  738      }
+  739      Object.freeze(boundaryMessages)
+  740      const request = markAgentLoopRequest(Object.freeze({
+  741        ...header.config,
+  742        messages: boundaryMessages,
+  743        toolHistory: session.toolHistory(),
+  744        ...header.tools !== undefined ? { tools: header.tools } : {},
+  745        sessionId: this.session.id,
+  746        signal,
+  747      }))
+  748      return request
+```
+
+留意三处细心的收尾设计：
+1. **避免重复冻结的开销（第 734–738 行）**：因为 `deriveMessages()` 复用着旧消息对象，这里用 `this.frozenMessages` 记住哪些消息已经冻结过，每步只需递归冻结新加入的那几条；
+2. **基线读取同样冻结**：在 `Session` 这一侧，每次 `requestHeader()` 返回历史基线前也会执行 `deepFreeze`（`session-store/src/index.ts:520-527`），防止外部拿到基线引用后原地修改，导致后续 `headerEquals` 比对失真；
+3. **唯独不冻结 `signal`**：`AbortSignal` 是运行期取消句柄，其余所有决定模型输入的字段（`header.config`、`messages`、`tools`）全部只读锁死，从源头杜绝“发给模型的字节与日志不一致”。
 
 ---
 

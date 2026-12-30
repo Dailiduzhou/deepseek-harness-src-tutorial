@@ -38,7 +38,7 @@
 2. **工具清单**（`tools`）：告诉模型“我给你配了哪些手脚”，每个工具都有名称、描述和参数结构（JSON Schema）。注意：**模型自己不会真的去读文件**，它只是知道有这么一个函数名和参数格式。
 3. **消息列表**（`messages`）：按时间排列的对话记录，包含系统提示词（`system`）、用户输入（`user`）、模型回复（`assistant`）以及工具执行结果（`tool`）。
 
-发出去之后，模型返回的结果通常不会等整段话全写完才一次性吐出，而是通过**流式响应（streaming）**一点一点推回来——每一个小片段就是一个流式块（chunk）。把这些片段拼起来，得到的 `assistant` 消息里可能包含普通文本，也可能包含一个或多个结构化的**工具调用请求（`tool-call`）**：
+发出去之后，模型返回的结果通常不会等整段话全写完才一次性吐出，而是通过 **流式响应（streaming）** 一点一点推回来——每一个小片段就是一个流式块（chunk）。把这些片段拼起来，得到的 `assistant` 消息里可能包含普通文本，也可能包含一个或多个结构化的 **工具调用请求（`tool-call`）**：
 
 ```json
 {
@@ -141,9 +141,9 @@
 
 ## 1.5 最早的循环长什么样？
 
-有了上面这层背景，再看 DeepSeek Harness 最早版本的循环实现，你会发现它和 `pi` coding agent 的极简骨架几乎一模一样，只是把 `messages.push(...)` 换成了 `session.append(...)`。
+有了上面这层背景，再看 DeepSeek Harness 最早版本的循环实现，你会发现它和 `pi` coding agent 的极简骨架几乎一模一样，只是把内存数组里的 `messages.push(...)` 换成了 `session.append(...)`。
 
-下面是最初的轮次入口——从收件箱取出排队的用户消息，逐条写入日志，再记一条 `turn/start` 进入循环：
+假设用户刚输入了第 1.1 节那句话——“帮我看看 package.json 里有哪些脚本”。先看一轮对话的入口代码，它是怎么把这条输入推进日志并启动步进循环的：
 
 ```ts
 # 最早版本的 packages/agent-loop/src/loop.ts:53-66
@@ -153,23 +153,27 @@
    56      for (const message of queued) {
    57        session.append('user/message', { content: message.content, source: message.source })
    58      }
-   59  
+   59
    60      session.append('turn/start', { turn, trigger })
    61      ctx.emit('agent/turn-start', agent, turn)
-   62  
+   62
    63      let reason: TurnEndReason = { kind: 'completed' }
    64      let step = 0
-   65  
+   65
    66      while (true) {
 ```
 
-紧接着在循环内部，调用 `session.deriveMessages()` 从日志拼出消息发给模型，拿到模型回复 `message` 后，逐个顺序执行工具调用：
+这 14 行非常直白：
+1. 第 54–58 行把收件箱里攒着的用户消息一次性取出来（`drainQueued()`），逐条作为 `user/message` 写进 `Session` 日志；
+2. 第 60 行写入 `turn/start`，在日志里划出一轮对话的起点；
+3. 第 66 行进入 `while (true)`，每一圈就是一步（Step）。
+
+进入循环体后，它会先调用 `session.deriveMessages()` 把日志里的事件翻译成 LLM API 要的 `messages` 数组，拼上模型配置发出去并接住流式回复。拿到这一步完整的 `message` 后，代码紧接着处理工具调用：
 
 ```ts
-# 最早版本的 packages/agent-loop/src/loop.ts:166-182
-  166  
+# 最早版本的 packages/agent-loop/src/loop.ts:167-182
   167    message = await ctx.waterfall('agent/step-result', agent, turn, step, message, async () => message)
-  168  
+  168
   169    // --- Tool execution (sequential; parallel execution is a TODO) ---
   170    const toolCalls = message.content.filter(block => block.type === 'tool-call')
   171    for (const call of toolCalls) {
@@ -186,11 +190,16 @@
   182        arguments: parsedArguments,
 ```
 
-仔细看，这个最早的实现已经立下了两条非常克制的种子原则：
-- **流式块本身就是重放记录**：收到的原始流式片段直接落盘，不靠事后拼凑。
-- **消息由日志派生（`session.deriveMessages()`）**：不再自己手工维护一份独立的内存 `messages` 数组。
+顺着这十几行也能一眼看清它的运行方式：
+- 第 167 行的 `ctx.waterfall(...)` 是一条允许外部插件按顺序拦截、观察或加工结果的钩子链，这里在进入工具执行前把本步的模型回复过一遍 `agent/step-result`；
+- 第 170–178 行从模型回复里筛出所有 `tool-call` 块，按顺序逐个先把调用记成 `tool/call` 事件，再把字符串参数 `JSON.parse` 成对象；
+- 第 179 行随后 `await ctx.tools.execute(...)` 依次等待每个工具执行完毕（正如第 169 行注释所写，这时连并发执行都还是一个 TODO），把结果记回日志后进入下一圈循环，直到模型不再请求工具为止。
 
-在理想情况下，这个最朴素的内核已经能像 `pi` coding agent 一样，完整跑通“用户提问 → 模型调工具 → 返回结果 → 模型给出最终答案”的全流程。
+仔细看，这个最早的实现虽然朴素，却已经悄悄立下了两条贯穿全书的种子原则：
+- **流式块本身就是重放记录**：模型推回来的原始流式片段直接落盘，不靠事后拼凑。
+- **消息由日志派生（`session.deriveMessages()`）**：循环本身不再手工维护一份容易跑偏的内存 `messages` 副本。
+
+在理想情况下，这套最小内核已经能像 `pi` coding agent 一样，完整跑通“用户提问 → 模型调工具 → 返回结果 → 模型给出最终答案”的全流程。
 
 ---
 

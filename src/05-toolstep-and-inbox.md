@@ -72,74 +72,20 @@ preStep 调用 claim  → 消息从 queues 移入 claim.pending
 
 ## 5.3 落到 DeepSeek Harness 源码里怎么实现
 
-我们分四个短切片，看这两套机制如何精确挂接到主干上。
+同样地，我们用一个具体的动态现场把“收件箱”和“工具快照”两条线串成一次连贯的单步旅程：
 
-### 5.3.1 抓拍与组装：`ToolStep.capture` 与 `preStep`
+> Agent 正在执行本轮第 1 步。就在第 2 步即将开始前：
+> 1. 用户发来一条纠偏指令 `steer("别改测试文件，只修实现")`；
+> 2. 第 2 步准备阶段里，注册表此刻提供 `[read_file, search]` 两个工具；
+> 3. 模型正在思考这几秒，插件突然热更新：卸载了 `search`，新增了 `deploy`。
 
-先看 `ToolStep` 本身——非常克制，只是一个把当前 `ToolDefinition` 列表锁进只读 `Map` 的不可变快照（`packages/core/tools/src/step.ts:15-32`）：
+下面按真实发生的时间顺序，从用户按下回车一路跟拍到工具执行。
 
-```ts
-# packages/core/tools/src/step.ts:15-32
-   15  export class ToolStep {
-   16    private readonly entries: ReadonlyMap<string, ToolDefinition>
-   17  
-   18    private constructor(readonly agent: Agent, declarations: readonly ToolDefinition[]) {
-   19      this.entries = new Map(declarations.map(definition => [definition.name, definition]))
-   20    }
-   21  
-   22    static capture(tools: Pick<ToolRegistry, 'getAll'>, agent: Agent): ToolStep {
-   23      return new ToolStep(agent, resolveToolList(tools.getAll(agent)))
-   24    }
-```
+---
 
-> （上段略去中间 JSDoc 注释，核心实现在 `step.ts:15-20, 30-32`。）
+### 5.3.1 外部输入入队：`send` 如何统一三种投递并防住“取消竞态”
 
-在主循环的 `preStep()` 中，它紧跟在 `inbox.claim` 和模型选择之后被捕获，并直接传给 `systemPrompt.assemble`（`packages/core/agent-loop/src/agent.ts:295-301`）：
-
-```ts
-# packages/core/agent-loop/src/agent.ts:295-301
-  295      const claimed = this.inbox.claim(target, position.turn)
-  296      const selection = this.model.current()
-  297      if (selection === undefined) {
-  298        throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`)
-  299      }
-  300      const toolStep = ToolStep.capture(this.loopCtx.tools, this)
-  301      const assembly = await this.loopCtx.systemPrompt.assemble({ ...assembleContextFor(this, signal), modelSelection: selection, toolStep })
-```
-
-### 5.3.2 执行期双向校验：`ctx.tools.execute`
-
-到了真正执行工具时，`ctx.tools.execute()` 把这张 `toolStep` 传进流水线的查找回调（`packages/core/tools/src/index.ts:553-572`）：
-
-```ts
-# packages/core/tools/src/index.ts:553-572
-  553    async execute(input: ToolBatchInput): Promise<ToolBatchResult> {
-  554      const root = this.selectRoot(input.agent)
-  555      const pipeline = new ToolExecutionPipeline(this.ctx, {
-  556        get: (name, scope, toolStep) => {
-  557          const entry = this.callRoot(() => root.get(name, scope))
-  558          return entry !== undefined && (toolStep?.declares(entry) ?? true) ? entry : undefined
-  559        },
-  560        reject: (exec) => {
-  561          // Only a registered tool the root does not offer directly, such as a program binding, is refused.
-  562          if (this.callRoot(() => root.get(exec.name, exec.agent)) !== undefined) return undefined
-  563          if (this.getRegistration(exec.name, exec.agent) === undefined) return undefined
-  564          // A step's declarations count only while the batch's root still offers them,
-  565          // so a root replaced during the step cannot name the refused tool.
-  566          const callable = exec.toolStep === undefined
-  567            ? this.callRoot(() => root.getAll(exec.agent))
-  568            : exec.toolStep.declarations.filter(entry => this.callRoot(() => root.get(entry.name, exec.agent)) === entry)
-  569          return new ToolNotFoundError(exec.name, [...new Set(callable.map(entry => entry.name))])
-  570        },
-  571      })
-  572      return executeToolBatch(input, pipeline)
-```
-
-看最关键的第 557–558 行：`root.get(name, scope)` 查到当前注册表里的条目后，必须再经过 `toolStep?.declares(entry)` 核对**同一对象引用**。这样既实现了“移除立即失效”，又保证了“新增不会偷渡进当前步”，连构造报错里的可用工具提示列表（第 568 行）也严格取两者的交集。
-
-### 5.3.3 统一投递入口：`send` / `followup` / `steer` / `inject`
-
-看 `packages/core/agent-loop/src/agent.ts:168-187`，所有外部用户输入都从这里落成 `agent/inbox/spliced` 事件：
+用户发出 `steer(...)` 时，入口落到 `packages/core/agent-loop/src/agent.ts:168-187`。所有外部投递方法都不直接操作内存数组，而是统一收敛到 `send()`，把队列修改写成一条 `agent/inbox/spliced` 事件：
 
 ```ts
 # packages/core/agent-loop/src/agent.ts:168-187
@@ -151,25 +97,29 @@ preStep 调用 claim  → 消息从 queues 移入 claim.pending
   173      this.inbox.splice(resolvedTarget, Infinity, 0, [message])
   174      if (wakeup) this.wakeDriver(wakingAfterAbort)
   175    }
-  176  
+  176
   177    followup(input: UserMessage): void {
   178      this.send(input, 'next-turn', true)
   179    }
-  180  
+  180
   181    steer(input: UserMessage): void {
   182      this.send(input, 'next-step', true)
   183    }
-  184  
+  184
   185    inject(input: UserMessage): void {
   186      this.send(input, 'next-step', false)
   187    }
 ```
 
-留意第 171–172 行这个容易踩坑的边界条件：如果当前正在跑的轮次已经进入取消收尾（`abort.signal.aborted` 为真），此时用户发了一条 `steer`（`wakeup = true`），它绝不能被塞进一个即将死掉的轮次里。因此 `send` 在写入 `splice` 之前就先判定 `wakingAfterAbort`，自动把它改派到 `'next-turn'`，等当前轮次收敛后再开启新一轮。
+除了把 `followup` / `steer` / `inject` 压成 `target × wakeup` 两个参数之外，第 171–172 行藏着一个非常真实的边界保护：
+- 如果用户发 `steer` 的那一毫秒，当前这一轮其实刚刚被取消、正在中止收尾（`this.phase.abort.signal.aborted === true`），这条需要唤醒 Agent 的新指令绝不能塞进一个已经死掉的轮次里；
+- 因此 `send()` 在执行 `inbox.splice` **之前**就先把 `wakingAfterAbort` 捕获下来，把它的落点自动改派为 `'next-turn'`——先捕获再插入，还能防止 `splice` 的同步观察者重入 `cancel()` 把这次分类改乱。
 
-### 5.3.4 折叠状态机：`inboxProjectionDefinition`
+---
 
-最后看 `packages/core/agent-loop/src/inbox.ts:97-119`，四条 `case` 精准对应前面画过的 claim 生命周期：
+### 5.3.2 渡过“认领缝隙”：`inboxProjectionDefinition` 如何折叠队列与 `claim`
+
+消息写成 `agent/inbox/spliced` 后，收件箱的真实状态完全由投影折叠器 `inboxProjectionDefinition` 从日志算出来（`packages/core/agent-loop/src/inbox.ts:97-119`）：
 
 ```ts
 # packages/core/agent-loop/src/inbox.ts:97-119
@@ -198,7 +148,71 @@ preStep 调用 claim  → 消息从 queues 移入 claim.pending
   119    },
 ```
 
-配合 `turn()` 异常路径里的 `this.inbox.returnClaims()`（在写 `turn/end` 前把实时报错未打开的认领退回队头），无论发生普通错误、主动取消、进程强杀还是会话分叉，每条待发消息的归属都能从日志里唯一推算出来。
+顺着这四条 `case` 跟踪用户那条 `steer` 消息的完整命运：
+1. **入队与认领（第 99–100 行）**：`send()` 落盘 splice 事件，把消息放进 `queues['next-step']`；随后进入第 2 步准备阶段时，`inbox.claim()` 再落一条 splice 事件，把消息从队列移进 `claim.pending`。
+2. **正常跨过边界（第 101–103 行）**：一旦主循环顺利写出 `step/start`，说明这批消息已经正式进入第 2 步，第 103 行立刻把 `claim.pending` 清零。
+3. **半路中断不丢消息（第 104–108 行）**：假如在 `claim()` 之后、`step/start` 之前突然翻车了——如果是实时报错，`turn()` 的异常路径会先调用 `this.inbox.returnClaims()` 把未打开的认领退回 `next-turn` 队头；如果是进程强杀、重启恢复写入 `turn/end` 且 `reason.kind === 'interrupted'`，第 107 行会把 `pending` 转存进 `claim.interrupted`，留给下一次恢复重发；若是其他正常/主动结束原因，则两个槽位一并清空。
+4. **分叉隔离（第 109–114 行）**：从父会话分叉（`session/end-seed` 且 `inherited === true`）时，子会话可以继承父会话排队中的 `queues`，但绝不继承父会话未打开的 `pending` 或 `interrupted`，避免新分支凭空重发父分支中途认领的消息。
+
+---
+
+### 5.3.3 汇合点 `preStep`：认领完消息，紧接着冻结本步的 `ToolStep` 快照
+
+现在第 1 步结束，主循环进入第 2 步的 `preStep()`（`packages/core/agent-loop/src/agent.ts:295-301`）——用户输入线和工具快照线正好在这里交汇：
+
+```ts
+# packages/core/agent-loop/src/agent.ts:295-301
+  295      const claimed = this.inbox.claim(target, position.turn)
+  296      const selection = this.model.current()
+  297      if (selection === undefined) {
+  298        throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`)
+  299      }
+  300      const toolStep = ToolStep.capture(this.loopCtx.tools, this)
+  301      const assembly = await this.loopCtx.systemPrompt.assemble({ ...assembleContextFor(this, signal), modelSelection: selection, toolStep })
+```
+
+看这 7 行的严格先后顺序：
+1. 第 295 行先通过 `this.inbox.claim(...)` 认领刚刚那条 `steer` 消息；
+2. 第 296–299 行锁定本步的模型选择；
+3. 第 300 行立刻调用 `ToolStep.capture(this.loopCtx.tools, this)`，把此刻注册表提供给该 Agent 的 `[read_file, search]` 冻结进不可变快照，紧接着第 301 行把这份 `toolStep` 传给 `systemPrompt.assemble`。
+
+`ToolStep` 自身的实现极其克制（`packages/core/tools/src/step.ts:15-20, 30-32`）：构造时把 `resolveToolList(tools.getAll(agent))` 存进私有的 `ReadonlyMap<string, ToolDefinition>`，对外只提供只读查询与声明列表。自此以后，第 2 步发给模型的提示词、请求 `tools` schema、以及接下来的工具执行全部只认这一份快照。
+
+---
+
+### 5.3.4 执行期防线：`ctx.tools.execute` 如何做到“移除即生效、新增等下步”
+
+现在回到开头场景的第三幕：第 2 步请求已经发出去，模型正在思考的这几秒，插件热更新把 `search` 卸载了、把 `deploy` 加进了注册表。紧接着模型返回了工具调用，主循环带着第 300 行抓拍的那份 `toolStep` 进入 `ctx.tools.execute`（`packages/core/tools/src/index.ts:553-572`）：
+
+```ts
+# packages/core/tools/src/index.ts:553-572
+  553    async execute(input: ToolBatchInput): Promise<ToolBatchResult> {
+  554      const root = this.selectRoot(input.agent)
+  555      const pipeline = new ToolExecutionPipeline(this.ctx, {
+  556        get: (name, scope, toolStep) => {
+  557          const entry = this.callRoot(() => root.get(name, scope))
+  558          return entry !== undefined && (toolStep?.declares(entry) ?? true) ? entry : undefined
+  559        },
+  560        reject: (exec) => {
+  561          // Only a registered tool the root does not offer directly, such as a program binding, is refused.
+  562          if (this.callRoot(() => root.get(exec.name, exec.agent)) !== undefined) return undefined
+  563          if (this.getRegistration(exec.name, exec.agent) === undefined) return undefined
+  564          // A step's declarations count only while the batch's root still offers them,
+  565          // so a root replaced during the step cannot name the refused tool.
+  566          const callable = exec.toolStep === undefined
+  567            ? this.callRoot(() => root.getAll(exec.agent))
+  568            : exec.toolStep.declarations.filter(entry => this.callRoot(() => root.get(entry.name, exec.agent)) === entry)
+  569          return new ToolNotFoundError(exec.name, [...new Set(callable.map(entry => entry.name))])
+  570        },
+  571      })
+  572      return executeToolBatch(input, pipeline)
+```
+
+把刚才发生的热更新事件代入第 556–570 行，结果清晰得像一道数学题：
+- **模型尝试调用被卸载的 `search`**：第 557 行 `root.get('search', scope)` 返回 `undefined`——**移除立即生效**，不会去执行一个已经下线的工具，直接进入未知工具错误路径。
+- **模型猜测并尝试调用刚新增的 `deploy`**：虽然第 557 行 `root.get('deploy', scope)` 查到了新条目，但第 558 行 `toolStep.declares(entry)` 核对的是**快照里保存的同一 `ToolDefinition` 对象引用**，返回 `false`——**新增延迟到下一步**，本步绝不允许未声明的工具偷渡执行。
+- **同名工具在步中被热替换成新版本**：因为引用不再相等，`toolStep.declares(entry)` 同样返回 `false`，防止新旧 schema 错配。
+- **连报错提示里的“可用工具列表”也严守交集（第 566–569 行）**：当构造 `ToolNotFoundError` 告诉模型“你还可以调哪些工具”时，只列出“快照声明过 **且** 当前 root 仍然提供同一引用”的工具（在例子里只剩 `['read_file']`），绝不把已下线的 `search` 或尚未声明的 `deploy` 漏给模型。
 
 ---
 

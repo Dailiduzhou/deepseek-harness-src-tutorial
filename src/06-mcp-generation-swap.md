@@ -56,11 +56,22 @@ Phase 2：原子切换（纯同步，无 await）
 
 ## 6.3 落到 DeepSeek Harness 源码里怎么实现
 
-我们分三个短切片，直接看 `packages/mcp/mcp-client` 中最关键的落地代码。
+同样找一个真实的重连现场来穿起这一节的三段源码：
 
-### 6.3.1 Phase 1 的闭包保护：拒绝失效代际与区分取消原因
+> 假设 Agent 连着一个叫 `github` 的外部 MCP 服务器（提供上百个工具）。此刻第 1 代连接正在工作，突然网络闪断：
+> - 第 1 代连接关闭（它的 `opts.signal` 被触发中止），而它之前发出的一次慢 `listTools` 此时还在网络上飘着；
+> - 与此同时，supervisor 迅速建立第 2 代连接并同步新工具表；
+> - 就在这几百毫秒的切换间隙里，模型恰好发起了一次对旧代际工具的调用。
 
-在 `syncTools` 的 Phase 1 中，每个工具都会生成一个绑定当次连接 `opts.signal` 的 `send` 闭包（`packages/mcp/mcp-client/src/tools.ts:218-239`）：
+顺着 Phase 1 准备、Phase 2 原子切换、以及大服务器按需加载三个环节，逐段看代码怎么把这几件事同时处理干净。
+
+---
+
+### 6.3.1 Phase 1 离岸构造：把代际信号焊死在每个工具的 `send` 闭包里
+
+进入 `syncTools`（`packages/mcp/mcp-client/src/tools.ts:185-266`）后，整个 Phase 1 都只操作局部变量，绝不触碰 `ToolRegistry`：先异步调用 `client.listTools(...)` 拉回工具清单，检查服务器有没有吐出重名工具，统一加上 `mcp__<server>__` 命名空间前缀，并为带 `outputSchema` 的工具提前编译本地校验器。
+
+最关键的一步，是为每个工具生成绑定了**当次连接代际 `opts.signal`** 的 `send` 闭包（`packages/mcp/mcp-client/src/tools.ts:218-239`）：
 
 ```ts
 # packages/mcp/mcp-client/src/tools.ts:218-239
@@ -88,14 +99,16 @@ Phase 2：原子切换（纯同步，无 await）
   239        }
 ```
 
-留意这 22 行里的三层防御：
-- **第 220–222 行**：如果这个工具所属的连接代际已经关闭（`opts.signal.aborted`），不等进入 SDK，直接抛出带明确错误码 `MCP_SERVER_UNAVAILABLE` 的错误；
-- **第 230 行**：真正调用 `client.callTool` 时，把“调用方取消信号 `execution.signal`”和“代际关闭信号 `opts.signal`”融合成一个信号，任何一方中断都能立即终止等待；
-- **第 236–237 行**：底层 SDK 会把中止信号统统包装成超时错误，这里在 `catch` 里优先重新抛出真实的中止原因，避免把用户取消或服务器断开误报成普通超时。外层包装（`tools.ts:256-263`）还会捕获 `McpSessionRefused`，通过 `sendAgain` 等待替代连接恢复。
+把刚才闪断现场里的那次调用代入这 22 行，三层防线立刻生效：
+1. **调用前拦截失效代际（第 220–222 行）**：第 1 代连接已经关闭，它的 `opts.signal.aborted` 为真——调用刚进门就直接抛出带错误码 `MCP_SERVER_UNAVAILABLE` 的 `McpToolError`，根本不把过期请求发进底层 SDK，第 4 章的批结算会顺理成章把它记成一条语义清晰的错误 `tool/result`。
+2. **在途调用双向融合取消（第 230 行）**：如果调用发出去了才遇上闪断，或用户主动点取消，`AbortSignal.any([execution.signal, opts.signal])` 让任意一方的中止都能立刻打断等待。
+3. **还原真实失败原因（第 236–238 行）**：底层 SDK 收到 aborted signal 时会统一报成超时错误，这里在 `catch` 里优先检查并抛出 `execution.signal` 或 `opts.signal` 的真实中止原因，不把断线和取消误判成超时。外层调用包装（`tools.ts:256-263`）还会接住服务端 session 过期抛出的 `McpSessionRefused`，通过 `sendAgain` 等待替代连接恢复或直至超时。
 
-### 6.3.2 Phase 2 的原子提交与全量回滚
+---
 
-慢异步的 Phase 1 全部构造完毕后，代码进入完全同步的 Phase 2 提交点（`packages/mcp/mcp-client/src/tools.ts:267-292`）：
+### 6.3.2 Phase 2 原子提交：`eligible()` 挡住旧代际，单帧切换或全量回滚
+
+慢异步的 `listTools` 返回、整套 `definitions` 在内存里全部造好之后，代码才迈进 Phase 2 的提交点（`packages/mcp/mcp-client/src/tools.ts:267-292`）：
 
 ```ts
 # packages/mcp/mcp-client/src/tools.ts:267-292
@@ -127,11 +140,18 @@ Phase 2：原子切换（纯同步，无 await）
   292  }
 ```
 
-第 270–291 行全程没有任何 `await`。在单线程的事件循环里，这意味着从卸载 `previous` 到新 `disposers` 注册完毕（或者在 `catch` 里全部回滚）是一个不可被打断的原子帧——任何外部 `ToolStep.capture` 都不可能抓到中间半成品。
+看看我们场景里新旧两代在这里分别会经历什么：
+- **第 1 代迟到的 `listTools` 终于返回了**：一进门撞上第 270 行的 `if (!eligible()) return previous`。因为第 1 代早已被淘汰，资格校验失败，函数直接原样返回，丝毫不惊动已经生效的新注册表。
+- **第 2 代通过 `eligible()` 校验**：从第 271 行到第 291 行全程**没有任何 `await`**。在单线程事件循环里，卸载旧代际（第 271 行）和注册新代际（第 274–281 行）锁在同一个不可被打断的同步帧中——任何并发发生的 `ToolStep.capture` 都不可能抓到“旧的一半 + 新的一半”。
+- **万一注册中途撞上命名冲突（第 282–289 行）**：`catch` 立刻把本轮已经放进去的 `disposers` 逐个 `dispose()` 回滚，确保模型看到的要么是完整的一代工具，要么整服全空，绝不留半成品。
 
-### 6.3.3 按需加载器的跨代发布与退场：`McpToolLoader.publish`
+---
 
-当 Phase 2 走第 280 行的 on-demand 分支时，看 `McpToolLoader.publish` 如何跨代维护各个 Agent 已按需加载的工具（`packages/mcp/mcp-client/src/tool-loading.ts:82-100`）：
+### 6.3.3 大服务器分支：on-demand 模式下 `McpToolLoader.publish` 如何跨代续接
+
+回到我们开头设定的 `github` 服务器——它足足有上百个工具，因此走的是第 280 行的 `opts.loader.publish(offered)` 分支。假如闪断之前，当前 Agent 已经按需加载了其中 3 个工具，现在第 1 代退场、第 2 代发布，这 3 个工具怎么不让模型重新加载一遍、又不会悬空失效？
+
+看 `McpToolLoader.publish` 的对称设计（`packages/mcp/mcp-client/src/tool-loading.ts:82-100`）：
 
 ```ts
 # packages/mcp/mcp-client/src/tool-loading.ts:82-100
@@ -156,9 +176,10 @@ Phase 2：原子切换（纯同步，无 await）
   100    }
 ```
 
-对比上半段（发布）和下半段（返回的退场函数）：
-- 退场函数（第 92–99 行）会注销加载器本身和所有 Agent 当前的注册句柄，但**刻意保留每个 Agent 的 `loads.names`**（曾经申请加载过的工具名列表）；
-- 下一代重连成功调用 `publish`（第 82–91 行）时，直接按 `loads.names` 为每个 Agent 重新挂上新代际里的同名工具定义；如果某个工具在新代际里消失了，顺手从 `loads.names` 里删掉。而当某个 Agent 被销毁时（`tool-loading.ts:63-68`），监听 `agent/disposed` 清理对应作用域，不留泄漏。
+把第 1 代退场和第 2 代发布拼在一起看，节奏非常清晰：
+1. **第 1 代退场（第 92–99 行）**：Phase 2 第 271 行调用旧代际返回的 disposer，一次性注销 `mcp__github__load_tools` 加载器本身和所有 Agent 当前的旧注册句柄，并清空 `loads.registered`；但**刻意保留了每个 Agent 的 `loads.names`**（那 3 个曾加载过的工具名）。
+2. **第 2 代发布（第 82–91 行）**：Phase 2 第 280 行调用新代际的 `publish(offered)`，先挂上加载器并更新目录，紧接着遍历每个 Agent 记住的 `loads.names`——那 3 个工具里只要新代际还提供，第 89 行就自动把带新连接闭包的版本重新挂进该 Agent 的隔离作用域；如果某个工具在新代际里已经下线，第 88 行顺手把它从 `loads.names` 里清理掉。
+3. **Agent 销毁不泄漏**：在构造阶段（`tool-loading.ts:63-68`），加载器还监听了 `agent/disposed`，某个 Agent 结束生命时自动释放它的作用域与记录。
 
 ---
 
