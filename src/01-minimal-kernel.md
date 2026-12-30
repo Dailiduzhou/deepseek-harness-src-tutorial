@@ -150,6 +150,8 @@ flowchart TD
 
 有了上面这层背景，再看 DeepSeek Harness 最早版本的循环实现，你会发现它和 `pi` coding agent 的极简骨架几乎一模一样，只是把内存数组里的 `messages.push(...)` 换成了 `session.append(...)`。
 
+> 注：本节两段 `packages/agent-loop/src/loop.ts` 摘录取自仓库早期历史快照（用于呈现重构前的起点）；在当前基线 `a27af8b272` 中，循环实现已迁入 `packages/core/agent-loop/src/agent.ts`，从第 2 章起全部源码切片均对应当前基线。
+
 假设用户刚输入了第 1.1 节那句话——“帮我看看 package.json 里有哪些脚本”。先看一轮对话的入口代码，它是怎么把这条输入推进日志并启动步进循环的：
 
 ```ts

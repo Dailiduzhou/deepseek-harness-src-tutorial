@@ -1,0 +1,8 @@
+{
+  "name": "mini-harness-ts",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test 'step-*/*.test.ts'"
+  }
+}

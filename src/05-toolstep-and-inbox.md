@@ -173,7 +173,7 @@ flowchart TD
 ```
 
 看这 7 行的严格先后顺序：
-1. 第 295 行先通过 `this.inbox.claim(...)` 认领刚刚那条 `steer` 消息；
+1. 第 295 行先通过 `this.inbox.claim(...)` 认领待投递消息（其中新轮启动调用 `claim('next-turn', ...)` 时会先排空全部 `next-step` 消息，再取最多一条 `next-turn` 消息，见 `packages/core/agent-loop/src/inbox.ts:201-206`；步间则直接认领 `next-step`）；
 2. 第 296–299 行锁定本步的模型选择；
 3. 第 300 行立刻调用 `ToolStep.capture(this.loopCtx.tools, this)`，把此刻注册表提供给该 Agent 的 `[read_file, search]` 冻结进不可变快照，紧接着第 301 行把这份 `toolStep` 传给 `systemPrompt.assemble`。
 

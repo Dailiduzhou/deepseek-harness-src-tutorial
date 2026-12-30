@@ -210,7 +210,7 @@ pnpm vitest run packages/mcp/mcp-client/tests/generation.spec.ts packages/mcp/mc
 
 ---
 
-## 6.5 把整本书拼回一张完整的数据流图
+## 6.5 把 Part I 单 Agent 内核拼回一张完整的数据流图
 
 回头看看我们从第 1 章那几十行极简循环一路走来的六层演进，会发现它们并不是六块拼凑的补丁，而是围绕同一条主干环环相扣的一整套系统：
 
@@ -228,4 +228,4 @@ flowchart TD
     S3 --> S4 --> S5 --> S6
 ```
 
-到这里，从最朴素的 LLM 请求循环到生产级 Agent Runtime 的核心骨架已经全部展开。如果你希望继续探索那些被我们刻意剥离在主线之外的插件容器、数据库持久化、取消信号传播、远程前端与测试门禁，可以继续翻阅[附录：正文剥离的工程基础设施清单](appendix-stripped-shells.md)。
+到这里，Part I 单 Agent 核心循环的六层演进已经全部展开。接下来进入 **[Part II 导读：从单 Agent 内核迈向生产级 Runtime](part2-intro.md)**，依次打开我们在 Part I 里刻意按住的五个生产级进阶专题（系统提示词与前缀缓存、句柄化持久化与 V0→V4 迁移、能力接缝与远程执行、PTC 程序化工具调用、以及 Scope / Subagent / Agent Teams 多代理协作）；其余更底层的运维外壳则统一收在书末的[附录：正文剥离的工程基础设施清单](appendix-stripped-shells.md)。

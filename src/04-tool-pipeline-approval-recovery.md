@@ -64,11 +64,10 @@ flowchart TD
 光看全景图还不够扎实。为了把这几层如何咬合看得清清楚楚，我们设想一个具体的运行时场景，**按真实执行的时间顺序从头跟拍到尾**：
 
 > 假设模型在一次回复里同时吐出了 3 个调用：
-> - `call_1`：读文件（无需审批，耗时较长）；
-> - `call_2`：执行 shell 命令（命中规则，需要人工审批）；
-> - `call_3`：读另一个小文件（无需审批，很快就能返回）。
+> - 三个都属于显式声明了**并发安全**的只读工具（`pipeline.ts:170-175` 规定只有分类器明确返回 `true` 才能并行）：`call_1`（读大文件，耗时较长）、`call_2`（读受保护路径，命中策略需要人工审批）、`call_3`（读小文件，很快返回）；
+> - 同时别忘了还有另一类**非并发安全（排他）工具**，例如持久 shell `bash`（`packages/shell/tool-bash-persistent/src/index.ts:417-441` 未声明并发安全）——一旦批次里夹杂了 `bash`，批调度器会自动在它前后切出独立的串行执行组（排他屏障），等前面的并行组全部落盘后再独占运行 `bash`，之后才启动后面的并行组（参见 `packages/core/agent-loop/tests/tool-calls.spec.ts:145`）。
 
-接下来顺着这 3 个调用的生命周期，分四步看 DeepSeek Harness 的真实代码是怎么一步步接力处理的。
+接下来顺着这三个并行组内调用（`call_1`、`call_2`、`call_3`）的生命周期，分四步看 DeepSeek Harness 的真实代码是怎么一步步接力处理的。
 
 ---
 
@@ -105,7 +104,7 @@ flowchart TD
 顺着这 16 行把我们的例子代入进去：
 - **`call_1`（读文件）** 进来后，`tools/pre-execute` 拦截链默认返回 `{ kind: 'allow' }`，跳过审批、再过一遍 `checkGuards` 也没被拒，函数末尾就会返回 `{ kind: 'dispatch', exec }`——意思是告诉调度器：“准入通过，可以放进并发池跑真正的工具体了。”
 - 如果某条调用在拦截门里被取消（第 322–327 行）或在 `checkGuards` 被拒（第 328 行之后包装成错误结果），`prepare` 会直接返回 `{ kind: 'post-result', exec, result }`，完全跳过工具体执行，直接等待按序落盘。
-- **`call_2`（跑 shell 命令）** 则在第 314 行被权限规则拦下，拦截链返回 `{ kind: 'ask', ... }`，于是第 319 行停下来调用 `this.serviceAsk(exec, gate)`，把流程交给了审批服务。
+- **`call_2`（读受保护路径）** 则在第 314 行被权限规则拦下，拦截链返回 `{ kind: 'ask', ... }`，于是第 319 行停下来调用 `this.serviceAsk(exec, gate)`，把流程交给了审批服务。
 
 ---
 
@@ -145,29 +144,29 @@ flowchart TD
 1. **第 245 行先验 `turnOpen`**：把审批严格关在已打开的 turn 边界内。否则一旦进程崩溃重启，两轮对话之间多出一条孤立的 `approval/asked`，恢复逻辑根本不知道该归属哪一轮。
 2. **第 252–260 行成对落盘**：生成唯一 `id`，问人之前先写 `approval/asked`，等 `decide()` 返回最终裁决后，再用同一个 `id` 写 `approval/decided`。哪怕审批中途进程被杀，日志里也能一眼看出有一条尚未决断的审批请求。
 
-真正等待用户回答的 `decide()`（`user-approval/src/index.ts:296-346`）则藏着三道极其务实的防御：
-- **策略硬短路**：如果当前会话的审批策略是 `'never'`，在分发给任何外部监听器**之前**就直接返回 `'rejected'`（第 304 行）——这样做是为了防止后面注册的高优先级监听器抢先插队放行。
+真正等待用户回答的 `decide()`（`user-approval/src/index.ts:296-346`）则藏着三道务实的防御：
+- **策略硬短路**：如果当前会话的审批策略是 `'never'`，在分发给任何外部监听器**之前**就直接返回 `'rejected'`（第 302 行）——这样做是为了防止后面注册的高优先级监听器抢先插队放行。
 - **异常与非法值默认拒绝（fail-closed）**：审批分发被包在 `Promise.resolve().then(() => this.ctx.waterfall(..., 'approval/request', ..., () => Promise.resolve('unavailable')))` 里，连同步抛错也能接住；下游无论没人接管、抛出异常，还是返回了词表之外的奇怪字符串，一律归一为 `'unavailable'`（拒绝），绝不把失败错误地当成放行。
-- **与取消信号竞速，迟到答案自动作废**：`decide()` 用 `new Promise` 把 `answer` 和 `req.signal` 的 `abort` 事件放进同一场竞速（`user-approval/src/index.ts:328-340`）：
+- **与取消信号竞速，迟到答案自动作废**：`decide()` 用 `new Promise` 把 `answer` 和 `req.signal` 的 `abort` 事件放进同一场竞速（`user-approval/src/index.ts:326-338`）：
 
 ```ts
-# packages/interaction/user-approval/src/index.ts:328-340
-  328        return await new Promise<ApprovalOutcome>((resolve) => {
-  329          const onAbort = () => {
-  330            signal.removeEventListener('abort', onAbort)
-  331            resolve('cancelled')
-  332          }
-  333          signal.addEventListener('abort', onAbort, { once: true })
-  334          void answer.then((outcome) => {
-  335            signal.removeEventListener('abort', onAbort)
-  336            // After an abort won the race this resolve is a settled-promise no-op:
-  337            // the late answer is discarded by construction.
-  338            resolve(outcome)
-  339          })
-  340        })
+# packages/interaction/user-approval/src/index.ts:326-338
+  326        return await new Promise<ApprovalOutcome>((resolve) => {
+  327          const onAbort = () => {
+  328            signal.removeEventListener('abort', onAbort)
+  329            resolve('cancelled')
+  330          }
+  331          signal.addEventListener('abort', onAbort, { once: true })
+  332          void answer.then((outcome) => {
+  333            signal.removeEventListener('abort', onAbort)
+  334            // After an abort won the race this resolve is a settled-promise no-op:
+  335            // the late answer is discarded by construction.
+  336            resolve(outcome)
+  337          })
+  338        })
 ```
 
-因为一个 Promise 一旦 settled 就不可再改，只要用户先点了取消，`onAbort` 立刻以 `'cancelled'` 胜出并释放等待；两秒后旧 UI 弹窗哪怕再传回一个 `'allowed-once'`，第 338 行的 `resolve(outcome)` 也只是空操作，迟到的批准绝不会让已取消的 `call_2` 偷偷启动。
+因为一个 Promise 一旦 settled 就不可再改，只要用户先点了取消，`onAbort` 立刻以 `'cancelled'` 胜出并释放等待；两秒后旧 UI 弹窗哪怕再传回一个 `'allowed-once'`，第 336 行的 `resolve(outcome)` 也只是空操作，迟到的批准绝不会让已取消的 `call_2` 偷偷启动。
 
 ---
 
@@ -177,53 +176,53 @@ flowchart TD
 
 调度器把它们各自的 `pipeline.dispatch(exec)` 扔进并发池 `inFlight`（受 `maxParallelToolCalls` 上限控制），三个工具体开始**真正并发地重叠执行**。每个调用结束时，只做一件事：把自己的结果放进按模型下标排好的槽位数组 `slots[index]`，**绝不直接写日志**。
 
-谁来写日志？每次并发池里有任意一个调用完成（`await Promise.race(inFlight.values())`），调度器就调用一次 `commitReady()`。让我们把三个调用的完成时间代入下面这 12 行代码里走一遍（`packages/core/tools/src/batch.ts:135-146`）：
+谁来写日志？每次并发池里有任意一个调用完成（`await Promise.race(inFlight.values())`），调度器就调用一次 `commitReady()`。让我们把三个并发安全只读调用的完成时间代入下面这 12 行代码里走一遍（`packages/core/tools/src/batch.ts:134-145`）：
 
 ```ts
-# packages/core/tools/src/batch.ts:135-146
-  135    const commitReady = async (): Promise<void> => {
-  136      while (committed < group.length) {
-  137        const slot = slots[committed]
-  138        if (slot === undefined) break
-  139        const call = group[committed]
-  140        const result = await pipeline.complete(slot.exec, slot)
-  141        // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded index
-  142        settlement.commit(call!.block, result, callSeqs[committed])
-  143        concluded ||= result.concludesTurn === true
-  144        committed++
-  145      }
-  146    }
+# packages/core/tools/src/batch.ts:134-145
+  134    const commitReady = async (): Promise<void> => {
+  135      while (committed < group.length) {
+  136        const slot = slots[committed]
+  137        if (slot === undefined) break
+  138        const call = group[committed]
+  139        const result = await pipeline.complete(slot.exec, slot)
+  140        // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded index
+  141        settlement.commit(call!.block, result, callSeqs[committed])
+  142        concluded ||= result.concludesTurn === true
+  143        committed++
+  144      }
+  145    }
 ```
 
 看看游标 `committed` 是怎么把“乱序完成”整理成“严格有序落盘”的：
-1. **第 10ms**：`call_3` 最快读完小文件，填入 `slots[2]`。`commitReady()` 启动，检查 `slots[0]`（`call_1`）还是 `undefined`，第 138 行直接 `break`——`call_3` 乖乖在槽位里等着，绝不抢跑；
+1. **第 10ms**：`call_3` 最快读完小文件，填入 `slots[2]`。`commitReady()` 启动，检查 `slots[0]`（`call_1`）还是 `undefined`，第 137 行直接 `break`——`call_3` 乖乖在槽位里等着，绝不抢跑；
 2. **第 50ms**：`call_1` 读完大文件，填入 `slots[0]`。`commitReady()` 跑完 `pipeline.complete` 并把 `call_1` 落盘，`committed` 推进到 `1`，一看 `slots[1]`（`call_2`）还空着，再次 `break`；
-3. **第 120ms**：`call_2` 的 shell 命令跑完，填入 `slots[1]`。`commitReady()` 进入循环，先落盘 `call_2`（`committed` → `2`），紧接着发现早已就绪的 `slots[2]`，顺手一并把 `call_3` 落盘（`committed` → `3`）。
+3. **第 120ms**：`call_2` 读完受保护路径，填入 `slots[1]`。`commitReady()` 进入循环，先落盘 `call_2`（`committed` → `2`），紧接着发现早已就绪的 `slots[2]`，顺手一并把 `call_3` 落盘（`committed` → `3`）。
 
-最终日志里的顺序依然严丝合缝是 `call_1 → call_2 → call_3`，而实际总耗时接近最慢的那一个，而不是三者相加。
+最终日志里的顺序依然严格保持 `call_1 → call_2 → call_3`，而实际总耗时接近最慢的那一个，而不是三者相加。（如果其中夹入一条非并发安全的 `bash`，批调度器会按执行组屏障自动切分：`[call_1]` 组落盘 → `[bash]` 独占运行并落盘 → `[call_3]` 组再启动，避免副作用与读操作交错。）
 
-落盘本身由第 142 行的 `settlement.commit` 完成（`packages/core/tools/src/batch.ts:248-262`）：
+落盘本身由第 141 行的 `settlement.commit` 完成（`packages/core/tools/src/batch.ts:247-261`）：
 
 ```ts
-# packages/core/tools/src/batch.ts:248-262
-  248    commit(block: ToolCallBlock, result: ToolExecutionResult, callSeq: SessionSeq | undefined): void {
-  249      if (this.input.log !== undefined) {
-  250        const { agent, log: { turn, step } } = this.input
-  251        // oxlint-disable-next-line typescript/no-non-null-assertion -- ToolBatchInput requires agent whenever log is provided
-  252        agent!.session.append('tool/result', {
-  253          turn, step,
-  254          message: createToolResultMessage({ callId: block.id, content: result.content, isError: result.isError }),
-  255          ...result.error?.info ? { error: result.error.info } : {},
-  256          ...result.meta !== undefined ? { meta: result.meta } : {},
-  257        }, {
-  258          surfaceOp: 'append',
-  259          // oxlint-disable-next-line typescript/no-non-null-assertion -- start records a call seq whenever this batch logs results
-  260          sourceEventSeqs: [callSeq!],
-  261        })
-  262      }
+# packages/core/tools/src/batch.ts:247-261
+  247    commit(block: ToolCallBlock, result: ToolExecutionResult, callSeq: SessionSeq | undefined): void {
+  248      if (this.input.log !== undefined) {
+  249        const { agent, log: { turn, step } } = this.input
+  250        // oxlint-disable-next-line typescript/no-non-null-assertion -- ToolBatchInput requires agent whenever log is provided
+  251        agent!.session.append('tool/result', {
+  252          turn, step,
+  253          message: createToolResultMessage({ callId: block.id, content: result.content, isError: result.isError }),
+  254          ...result.error?.info ? { error: result.error.info } : {},
+  255          ...result.meta !== undefined ? { meta: result.meta } : {},
+  256        }, {
+  257          surfaceOp: 'append',
+  258          // oxlint-disable-next-line typescript/no-non-null-assertion -- start records a call seq whenever this batch logs results
+  259          sourceEventSeqs: [callSeq!],
+  260        })
+  261      }
 ```
 
-留意第 258–260 行与前几章的呼应：这条 `tool/result` 一方面通过 `surfaceOp: 'append'` 正式进入第 2 章的 `Surface` 模型视图，另一方面把 `sourceEventSeqs` 牢牢锚回 4.3.1 入口记账时拿到的 `[callSeq!]`。
+留意第 257–259 行与前几章的呼应：这条 `tool/result` 一方面通过 `surfaceOp: 'append'` 正式进入第 2 章的 `Surface` 模型视图，另一方面把 `sourceEventSeqs` 牢牢锚回 4.3.1 入口记账时拿到的 `[callSeq!]`。
 
 如果在执行途中用户温和地触发了取消（`signal.aborted`），调度器会先等已经在途的调用收口完毕，然后把后面尚未启动的调用逐个交给 `settlement.skip()`，按序补齐“调度前取消”的 `tool/call` 与 `tool/result`；如果并发池内部炸出调度级异常，调度器也会先执行 `await Promise.allSettled(inFlight.values())` 等所有已发出的在途任务全部落定，再向上抛出，绝不放任孤儿 Promise 在后台继续写日志。
 
@@ -320,10 +319,10 @@ flowchart TD
 
 ### 动手验证与思考题
 
-在 `deepseek-harness` 仓库根目录运行以下规格测试，验证并发工具按模型顺序提交、取消收口、审批审计对与默认拒绝，以及悬空调用恢复：
+在 `deepseek-harness` 仓库根目录运行以下规格测试，验证并发安全分组与排他屏障（`tool-calls.spec.ts`）、请求头工具顺序（`tool-order.spec.ts`）、取消收口、审批审计对与默认拒绝，以及悬空调用恢复：
 
 ```sh
-pnpm vitest run packages/core/agent-loop/tests/tool-order.spec.ts packages/core/agent-loop/tests/cancel.spec.ts packages/interaction/user-approval/tests/approval.spec.ts packages/core/session/tests/repair.spec.ts
+pnpm vitest run packages/core/agent-loop/tests/tool-calls.spec.ts packages/core/agent-loop/tests/tool-order.spec.ts packages/core/agent-loop/tests/cancel.spec.ts packages/interaction/user-approval/tests/approval.spec.ts packages/core/session/tests/repair.spec.ts
 ```
 
 <details>

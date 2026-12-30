@@ -142,7 +142,7 @@ flowchart TD
   - 如果运行中途增删了工具或改了采样参数，`!headerEquals(baseline, header)` 触发 `reason: 'change'`；
   - 如果配置和工具一字没变，仅仅是第 2 章的 `Surface` 换代了（`startsSeries` 为真），第 694 行仍会落盘 `reason: 'series'`，告诉重放器这里开启了一段新的消息序列。
 
-紧跟在这段之后（`agent.ts:696-710`），只要发现新旧工具名列表有增删，还会顺手追加一条 `developer/message` 写明新增或移除了哪些工具，并用 `headerSeq` 指向刚刚落盘的 `request/header`，让模型也能从对话轨迹里直接察觉工具变化。
+紧跟在这段之后（`agent.ts:696-710`），只要发现新旧工具名列表有增删，还会顺手追加一条 `developer/message` 写明新增或移除了哪些工具；其中**包含新增工具时**（`agent.ts:703-708`）才会附带 `headerSeq` 指向刚刚落盘的 `request/header`（纯删除工具不附带 `headerSeq`），让模型也能从对话轨迹里直接察觉工具变化。
 
 ---
 
