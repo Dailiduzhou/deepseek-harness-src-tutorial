@@ -58,12 +58,13 @@
 - **`queues`**：`next-turn` 与 `next-step` 两条待发队列；
 - **`claim`**：拆成 `pending`（刚认领、还没走到 `step/start`）与 `interrupted`（还没走到 `step/start` 就因中断结束轮次、留待下次重发）两个槽位：
 
-```text
-inbox.splice 入队   → queues 增加消息
-preStep 调用 claim  → 消息从 queues 移入 claim.pending
-  ├─ 正常走到 step/start         → claim.pending 清空（消息已正式进本步）
-  ├─ 还没到 step/start 就崩溃中断 → turn/end(interrupted) 把 pending 挪进 claim.interrupted，下次恢复重发
-  └─ 从父会话分叉（fork）         → 继承父会话 queues，但清空父会话未打开的 pending/interrupted
+```mermaid
+flowchart TD
+    S["agent.send → inbox.splice\n写入 agent/inbox/spliced"] --> Q["进入 queues\n(next-turn / next-step)"]
+    Q --> C["preStep 调用 inbox.claim()\n消息从 queues 移入 claim.pending"]
+    C -- "正常走到 step/start" --> OK["清空 claim.pending\n消息已正式进入本步"]
+    C -- "step/start 前崩溃中断" --> INT["turn/end (reason = interrupted)\npending 转入 claim.interrupted，恢复后重发"]
+    C -- "从父会话分叉 (fork)" --> FK["session/end-seed (inherited = true)\n继承 queues，但清空未打开的 pending / interrupted"]
 ```
 
 一条消息从被用户敲下回车到真正发给模型，全程没有任何一步会掉进内存黑洞。
@@ -119,40 +120,40 @@ preStep 调用 claim  → 消息从 queues 移入 claim.pending
 
 ### 5.3.2 渡过“认领缝隙”：`inboxProjectionDefinition` 如何折叠队列与 `claim`
 
-消息写成 `agent/inbox/spliced` 后，收件箱的真实状态完全由投影折叠器 `inboxProjectionDefinition` 从日志算出来（`packages/core/agent-loop/src/inbox.ts:97-119`）：
+消息写成 `agent/inbox/spliced` 后，收件箱的真实状态完全由投影折叠器 `inboxProjectionDefinition` 从日志算出来（`packages/core/agent-loop/src/inbox.ts:101-123`）：
 
 ```ts
-# packages/core/agent-loop/src/inbox.ts:97-119
-   97    apply(state: InboxProjectionState, event): InboxProjectionState {
-   98      switch (event.type) {
-   99        case 'agent/inbox/spliced':
-  100          return foldInboxSplice(state, event)
-  101        case 'step/start':
-  102          if (state.claim.pending.length === 0) return state
-  103          return { ...state, claim: { ...state.claim, pending: [] } }
-  104        case 'turn/end': {
-  105          const { pending, interrupted } = state.claim
-  106          if (pending.length === 0 && interrupted.length === 0) return state
-  107          return { ...state, claim: { pending: [], interrupted: event.data.reason.kind === 'interrupted' ? pending : [] } }
-  108        }
-  109        case 'session/end-seed': {
-  110          // A fork inherits its parent's queue, never a claim the parent's turn left unopened.
-  111          const { pending, interrupted } = state.claim
-  112          if (event.data.inherited !== true || (pending.length === 0 && interrupted.length === 0)) return state
-  113          return { ...state, claim: { pending: [], interrupted: [] } }
-  114        }
-  115        default:
-  116          // Other Session events leave the inbox unchanged.
-  117          return state
-  118      }
-  119    },
+# packages/core/agent-loop/src/inbox.ts:101-123
+  101    apply(state: InboxProjectionState, event): InboxProjectionState {
+  102      switch (event.type) {
+  103        case 'agent/inbox/spliced':
+  104          return foldInboxSplice(state, event)
+  105        case 'step/start':
+  106          if (state.claim.pending.length === 0) return state
+  107          return { ...state, claim: { ...state.claim, pending: [] } }
+  108        case 'turn/end': {
+  109          const { pending, interrupted } = state.claim
+  110          if (pending.length === 0 && interrupted.length === 0) return state
+  111          return { ...state, claim: { pending: [], interrupted: event.data.reason.kind === 'interrupted' ? pending : [] } }
+  112        }
+  113        case 'session/end-seed': {
+  114          // A fork inherits its parent's queue, never a claim the parent's turn left unopened.
+  115          const { pending, interrupted } = state.claim
+  116          if (event.data.inherited !== true || (pending.length === 0 && interrupted.length === 0)) return state
+  117          return { ...state, claim: { pending: [], interrupted: [] } }
+  118        }
+  119        default:
+  120          // Other Session events leave the inbox unchanged.
+  121          return state
+  122      }
+  123    },
 ```
 
 顺着这四条 `case` 跟踪用户那条 `steer` 消息的完整命运：
-1. **入队与认领（第 99–100 行）**：`send()` 落盘 splice 事件，把消息放进 `queues['next-step']`；随后进入第 2 步准备阶段时，`inbox.claim()` 再落一条 splice 事件，把消息从队列移进 `claim.pending`。
-2. **正常跨过边界（第 101–103 行）**：一旦主循环顺利写出 `step/start`，说明这批消息已经正式进入第 2 步，第 103 行立刻把 `claim.pending` 清零。
-3. **半路中断不丢消息（第 104–108 行）**：假如在 `claim()` 之后、`step/start` 之前突然翻车了——如果是实时报错，`turn()` 的异常路径会先调用 `this.inbox.returnClaims()` 把未打开的认领退回 `next-turn` 队头；如果是进程强杀、重启恢复写入 `turn/end` 且 `reason.kind === 'interrupted'`，第 107 行会把 `pending` 转存进 `claim.interrupted`，留给下一次恢复重发；若是其他正常/主动结束原因，则两个槽位一并清空。
-4. **分叉隔离（第 109–114 行）**：从父会话分叉（`session/end-seed` 且 `inherited === true`）时，子会话可以继承父会话排队中的 `queues`，但绝不继承父会话未打开的 `pending` 或 `interrupted`，避免新分支凭空重发父分支中途认领的消息。
+1. **入队与认领（第 103–104 行）**：`send()` 落盘 splice 事件，把消息放进 `queues['next-step']`；随后进入第 2 步准备阶段时，`inbox.claim()` 再落一条 splice 事件，把消息从队列移进 `claim.pending`。
+2. **正常跨过边界（第 105–107 行）**：一旦主循环顺利写出 `step/start`，说明这批消息已经正式进入第 2 步，第 107 行立刻把 `claim.pending` 清零。
+3. **半路中断不丢消息（第 108–112 行）**：假如在 `claim()` 之后、`step/start` 之前突然翻车了——如果是实时报错，`turn()` 的异常路径会先调用 `this.inbox.returnClaims()` 把未打开的认领退回 `next-turn` 队头；如果是进程强杀、重启恢复写入 `turn/end` 且 `reason.kind === 'interrupted'`，第 111 行会把 `pending` 转存进 `claim.interrupted`，留给下一次恢复重发；若是其他正常/主动结束原因，则两个槽位一并清空。
+4. **分叉隔离（第 113–118 行）**：从父会话分叉（`session/end-seed` 且 `inherited === true`）时，子会话可以继承父会话排队中的 `queues`，但绝不继承父会话未打开的 `pending` 或 `interrupted`，避免新分支凭空重发父分支中途认领的消息。
 
 ---
 
@@ -216,12 +217,36 @@ preStep 调用 claim  → 消息从 queues 移入 claim.pending
 
 ---
 
-## 5.4 代价与最后一道边界
+## 5.4 代价、动手验证与最后一道边界
 
 把工具集快照化、把收件箱日志化，换来了严格的单步一致性，代价也一目了然：
 - 步中新增的热更新工具不会立刻生效，最长延迟一个完整模型响应时间；
 - 每走一步都要在 `preStep` 执行一次 `getAll(agent)` 和 `resolveToolList`；
 - 收件箱状态机多了 `pending` 与 `interrupted` 两个槽位，排查“为什么某条消息没发出去”时，需要结合 `turn/end` 的结束原因顺着折叠规则看。
+
+### 动手验证与思考题
+
+在 `deepseek-harness` 仓库根目录运行以下规格测试，验证 `Inbox` 事件投影与 claim 恢复，以及 `ToolStep` 在步中热更新时的双向过滤行为：
+
+```sh
+pnpm vitest run packages/core/agent-loop/tests/inbox-projection.spec.ts packages/core/agent-loop/tests/tool-updates.spec.ts
+```
+
+<details>
+<summary>思考题 1：为什么工具热更新采用“移除立即生效、新增延迟到下一步”的不对称策略，而不是两者都延迟或两者都立即生效？</summary>
+
+如果移除也延迟到下一步，说明模型会去调用一个插件已经卸载、底层资源可能已释放的死工具；如果新增也立即生效，模型在当前步的 `request/header` 和 prompt 里压根没声明过这个工具，却能靠猜名字偷渡调通，直接打破了“模型声明集与可执行集一致”的不变量。通过 `root.get(...)` 与 `toolStep.declares(entry)` 取交集，刚好同时守住两条安全边界。
+
+</details>
+
+<details>
+<summary>思考题 2：在 <code>inboxProjectionDefinition</code> 里，为什么 <code>session/end-seed</code> 分叉时保留父会话的 <code>queues</code>，却要清空 <code>claim.pending</code> 和 <code>claim.interrupted</code>？</summary>
+
+`queues` 里是尚未被任何轮次认领的排队消息，分叉出来的子分支可以继续消费；而 `claim.pending` / `claim.interrupted` 属于父会话某次半途而废的轮次认领态，子会话分叉后开启的是全新的独立执行线，不应把父分支未打开轮次的残留认领凭空重发一遍。
+
+</details>
+
+---
 
 到这里，只要所有工具都来自**本地进程内部**，整套 Agent Runtime 已经非常稳固了。但现代编码 Agent 往往还要通过 **MCP（Model Context Protocol）** 连接外部进程或远程工具服务器——外部世界会断线重连、会随时推送整套工具列表变更、单个服务器还可能暴露几百个工具。
 

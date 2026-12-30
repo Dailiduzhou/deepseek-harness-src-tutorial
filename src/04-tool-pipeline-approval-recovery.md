@@ -38,35 +38,18 @@ LLM API 有一条非常严格的协议约束：**只要 `assistant` 消息里发
 
 把这四个问题放在一起看，核心矛盾非常清晰：**单条工具能不能跑（策略）**、**一批工具怎么并发又不乱序（调度）**、**审批怎么留痕（审计）**、以及**断尾怎么安全补齐（恢复）**，全揉在一个大函数里必乱无疑，必须拆成四个职责分明的层，但用同一条事件日志串起来：
 
-```text
-模型返回 [call_1, call_2, call_3]
-  │
-  ├─ 调度层（batch）：管并发池与提交顺序
-  │    1. 按模型顺序逐个记账：先写入 tool/call（拿到 callSeq）
-  │    2. 按顺序走每条调用的“准备阶段”（可能需要人工审批）
-  │    3. 获准执行的工具体放进并发池重叠运行（受最大并发数限制）
-  │    4. 落盘游标 committed 只按模型原序连续推进：
-  │       哪怕 call_2 先算完，也要等 call_1 落完 tool/result 再写 call_2
-  │
-  ├─ 策略流水线（pipeline）：把单条工具拆成三段
-  │    prepare（拦截门 → 审批 → 安全守卫）
-  │      → 返回明确指令：放行执行 / 已拒绝或取消直接收尾
-  │    dispatch（真正并发执行工具体）
-  │    complete（后置钩子、内容整理与冻结）
-  │
-  ├─ 审批服务（user-approval）：成对审计 + 默认拒绝
-  │    1. 检查当前是否处于打开的 turn，不在直接报错（绝不产生轮外孤立事件）
-  │    2. 先写 approval/asked → 等待回答（或 abort 抢先取消）→ 再写 approval/decided
-  │    3. 没人回答、回答非法或回答器抛错，一律按 unavailable（拒绝）收口
-  │
-  └─ 统一恢复状态机（ToolCallRecovery）：一套折叠逻辑管三种意外
-       监听日志里的 assistant/message、tool/call、tool/result：
-         - 出现 tool-call → 记入待完成表 pendingCalls
-         - 出现 tool/call → 给对应项标上 callSeq（证明“已启动”）
-         - 出现匹配的 tool/result → 从 pendingCalls 销账
-       一旦发生实时异常、进程崩溃重启、或从打开的轮次分叉：
-         - 没有 callSeq → 合成 TOOL_NOT_STARTED（明确告知模型未启动、可重试）
-         - 已有 callSeq → 合成 TOOL_OUTCOME_UNKNOWN（明确告知模型结果未知、别盲目重试）
+```mermaid
+flowchart TD
+    M["模型返回 assistant/message\n[call_1, call_2, call_3]"] --> B1["1. 调度层 batch：按模型顺序记 tool/call\n保存各自 callSeq"]
+    B1 --> P["2. 策略流水线 pipeline.prepare (按序串行)\ntools/pre-execute 拦截门 → guards"]
+    P -- "需要人工确认 (ask)" --> A["审批服务 ApprovalService\n校验 turnOpen → 写 approval/asked\n默认拒绝 / abort 竞速 → 写 approval/decided"]
+    A --> P2{"准入结果"}
+    P -- "直接放行 / 拒绝 / 取消" --> P2
+    P2 -- "dispatch" --> D["3. 并发池 inFlight：pipeline.dispatch\n受 maxParallelToolCalls 限制，结果写入 slots[i]"]
+    P2 -- "post-result / final-result" --> S["跳过工具体，直接写入 slots[i]"]
+    D --> C["4. 有序落盘 commitReady (游标 committed)\npipeline.complete → 写 tool/result (sourceEventSeqs: [callSeq])"]
+    S --> C
+    M -. "边跑边监听 session/event" .-> R["统一恢复状态机 ToolCallRecovery\n实时异常 / 崩溃重启 / 分叉补齐\n无 callSeq → TOOL_NOT_STARTED\n有 callSeq → TOOL_OUTCOME_UNKNOWN"]
 ```
 
 花半分钟消化一下这张全景图，你会发现最妙的设计在于**收口的一致性**：
@@ -240,7 +223,7 @@ LLM API 有一条非常严格的协议约束：**只要 `assistant` 消息里发
   262      }
 ```
 
-留意第 258–260 行与前几章的呼应：这条 `tool/result` 一方面通过 `surfaceOp: 'append'` 正式进入第 3 章的 `Surface` 模型视图，另一方面把 `sourceEventSeqs` 牢牢锚回 4.3.1 入口记账时拿到的 `[callSeq!]`。
+留意第 258–260 行与前几章的呼应：这条 `tool/result` 一方面通过 `surfaceOp: 'append'` 正式进入第 2 章的 `Surface` 模型视图，另一方面把 `sourceEventSeqs` 牢牢锚回 4.3.1 入口记账时拿到的 `[callSeq!]`。
 
 如果在执行途中用户温和地触发了取消（`signal.aborted`），调度器会先等已经在途的调用收口完毕，然后把后面尚未启动的调用逐个交给 `settlement.skip()`，按序补齐“调度前取消”的 `tool/call` 与 `tool/result`；如果并发池内部炸出调度级异常，调度器也会先执行 `await Promise.allSettled(inFlight.values())` 等所有已发出的在途任务全部落定，再向上抛出，绝不放任孤儿 Promise 在后台继续写日志。
 
@@ -289,7 +272,7 @@ LLM API 有一条非常严格的协议约束：**只要 `assistant` 消息里发
   144        }
 ```
 
-把刚才翻车的瞬间喂给这台状态机，账本里的变化一目了然：
+把刚才翻车的瞬间喂给这台状态机，账本里的变化一目了然（注意失败或重试的模型调用落盘的是 `assistant/attempt`，压根不会进入第 124 行的 `assistant/message` 分支，因此不会制造虚假的悬空工具调用）：
 1. 看到 `assistant/message`（第 124–130 行）：把 `call_1`、`call_2`、`call_3` 依次记入 `pendingCalls`，此时三者的 `callSeq` 全都是 `undefined`；
 2. 看到 `call_1` 的 `tool/call` 再看到它的 `tool/result`（第 136–143 行）：核对 `surfaceOp === 'append'` 且 `turn`、`step` 完全匹配后，把 `call_1` 销账删除；
 3. 看到 `call_2` 的 `tool/call`（第 131–135 行）：给 `call_2` 补上 `entry.callSeq = event.seq`；
@@ -328,11 +311,35 @@ LLM API 有一条非常严格的协议约束：**只要 `assistant` 消息里发
 
 ---
 
-## 4.4 代价与下一步：步内已闭环，但步前入口还在漂移
+## 4.4 代价、动手验证与下一步
 
 这一套工具与恢复体系当然有自己的成本：
 - 每条工具调用至少写入 2 条事件（`tool/call` 与 `tool/result`），若走人工审批再加 2 条；
 - 并发调度因为坚持按模型顺序落盘，排在前面的慢工具会阻塞排在后面已完成结果的写入（尽管它们的执行过程本身仍然并发重叠）；
 - `ToolCallRecovery` 依赖从 step 开始连续监听每一条 `session/event`，漏掉任何一条都会导致待完成计数失真。
 
-现在，**进入一步之后**的所有关键动作——请求重建、视图改写、工具审批并发、异常断尾修复——全都站稳了。接下来我们往回退半步，把视线移到**进入一步之前**：如果运行中途有插件热更新了工具列表，或者用户在 Agent 正忙着跑步骤时中途插了新话，怎么保证这一步的“输入”不会在半路被改乱、也不会在重启时弄丢？
+### 动手验证与思考题
+
+在 `deepseek-harness` 仓库根目录运行以下规格测试，验证并发工具按模型顺序提交、取消收口、审批审计对与默认拒绝，以及悬空调用恢复：
+
+```sh
+pnpm vitest run packages/core/agent-loop/tests/tool-order.spec.ts packages/core/agent-loop/tests/cancel.spec.ts packages/interaction/user-approval/tests/approval.spec.ts packages/core/session/tests/repair.spec.ts
+```
+
+<details>
+<summary>思考题 1：为什么 <code>pipeline.prepare</code> 必须按模型顺序串行执行，而 <code>pipeline.dispatch</code> 却可以放进并发池？</summary>
+
+`prepare` 阶段包含人工审批（`serviceAsk`）和前置策略决策，如果多个工具并发进入 `prepare`，界面上会同时弹出多个互相抢焦点的审批框，且前一个调用触发的取消或策略变化无法及时拦住后面的准备动作。把 `prepare` 串行有序化、只让真正耗时且已获准执行的 `dispatch` 工具体并发重叠，再配合 `commitReady` 按序落盘，既拿到了并发提速，又保住了交互与日志秩序。
+
+</details>
+
+<details>
+<summary>思考题 2：在崩溃恢复时，为什么 <code>ToolCallRecovery</code> 要严格区分 <code>TOOL_NOT_STARTED</code> 和 <code>TOOL_OUTCOME_UNKNOWN</code>？</summary>
+
+两者的外部副作用风险截然不同。日志里没有对应的 `tool/call` 时，说明工具体根本没启动，告知模型 `TOOL_NOT_STARTED` 可以让它安全重试；一旦日志里已经落了 `tool/call` 却缺少 `tool/result`，说明工具可能已经写过磁盘或调用过外部接口，必须通过 `TOOL_OUTCOME_UNKNOWN` 提醒模型先核查现场状态，绝不要盲目重复执行。
+
+</details>
+
+---
+
+现在，**进入一步之后**的所有关键动作——视图改写、请求重建、工具审批并发、异常断尾修复——全都站稳了。接下来我们往回退半步，把视线移到**进入一步之前**：如果运行中途有插件热更新了工具列表，或者用户在 Agent 正忙着跑步骤时中途插了新话，怎么保证这一步的“输入”不会在半路被改乱、也不会在重启时弄丢？

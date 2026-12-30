@@ -12,6 +12,7 @@ create-missing = false
 default-theme = "light"
 preferred-dark-theme = "navy"
 git-repository-url = "https://github.com/Dailiduzhou/deepseek-harness-src-tutorial"
+additional-js = ["theme/mermaid-init.js"]
 fold.enable = true
 fold.level = 1
 
