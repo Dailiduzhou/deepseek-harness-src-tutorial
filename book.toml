@@ -11,7 +11,7 @@ create-missing = false
 [output.html]
 default-theme = "light"
 preferred-dark-theme = "navy"
-git-repository-url = ""
+git-repository-url = "https://github.com/Dailiduzhou/deepseek-harness-src-tutorial"
 fold.enable = true
 fold.level = 1
 

@@ -34,4 +34,4 @@ mdbook serve --open
 mdbook build
 ```
 
-构建生成的 `tutorial/book/` 可直接部署至 GitHub Pages、Cloudflare Pages、Nginx 或任意静态文件托管服务。
+构建生成的 `book/` 不纳入版本控制。推送到 `main` 分支后，GitHub Actions（`.github/workflows/deploy.yml`）会自动构建并部署到 GitHub Pages；也可将 `book/` 目录部署至 Cloudflare Pages、Nginx 或任意静态文件托管服务。
