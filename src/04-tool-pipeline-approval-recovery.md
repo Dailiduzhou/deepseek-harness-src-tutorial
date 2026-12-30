@@ -78,14 +78,29 @@ LLM API 有一条非常严格的协议约束：**只要 `assistant` 消息里发
 
 ## 4.3 落到 DeepSeek Harness 源码里怎么实现
 
-全景清楚了，我们分五小块看 DeepSeek Harness 的真实代码，每一块都不超过二十几行。
+光看全景图还不够扎实。为了把这几层如何咬合看得清清楚楚，我们设想一个具体的运行时场景，**按真实执行的时间顺序从头跟拍到尾**：
 
-### 4.3.1 策略流水线的第一关：`pipeline.prepare`
+> 假设模型在一次回复里同时吐出了 3 个调用：
+> - `call_1`：读文件（无需审批，耗时较长）；
+> - `call_2`：执行 shell 命令（命中规则，需要人工审批）；
+> - `call_3`：读另一个小文件（无需审批，很快就能返回）。
 
-调度器准备发起一条工具调用时，先把控制权交给 `pipeline.prepare`（`packages/core/tools/src/pipeline.ts:313-331`）：
+接下来顺着这 3 个调用的生命周期，分四步看 DeepSeek Harness 的真实代码是怎么一步步接力处理的。
+
+---
+
+### 4.3.1 入口记账与准入准备：先落 `tool/call`，再走 `pipeline.prepare`
+
+模型返回 `assistant/message` 后，主循环把 `[call_1, call_2, call_3]` 交给 `ctx.tools.execute`，进入批调度器（`packages/core/tools/src/batch.ts`）。
+
+这里有一个很容易被忽略、但对容错至关重要的先后顺序：**调度器不是等工具真正跑起来才写日志，而是在进入准备阶段之前，就先按模型顺序调用 `BatchSettlement.start` 写入 `tool/call`，并把日志返回的序号存进 `callSeqs[index]`**。这样做有两个好处：第一，万一后续在审批等待或准备阶段发生崩溃，日志里已经留下了“该调用已进入处理流程”的明确痕迹；第二，提前拿到 `callSeq`，后面写入 `tool/result` 时就能精准指回它。
+
+记完账后，调度器**按模型顺序逐个调用 `pipeline.prepare`**。注意：虽然工具体本身可以并发跑，但准备阶段是串行有序推进的——否则 3 个工具同时弹出 3 个审批窗口、或者前一个工具已经触发取消而后面的还在弹审批，交互和状态都会彻底失控。
+
+看 `pipeline.prepare` 里决定一条调用“放行、询问还是拦下”的核心分流（`packages/core/tools/src/pipeline.ts:313-328`）：
 
 ```ts
-# packages/core/tools/src/pipeline.ts:313-331
+# packages/core/tools/src/pipeline.ts:313-328
   313        const carrier = scopeTarget(this.tools, exec.agent)
   314        const gate = await this.ctx.waterfall(
   315          carrier, 'tools/pre-execute', exec,
@@ -102,19 +117,22 @@ LLM API 有一条非常严格的协议约束：**只要 `assistant` 消息里发
   326          return { kind: 'post-result', exec, result: toolAbortedBeforeDispatchResult() }
   327        }
   328        const denial = decision.kind === 'allow' ? this.tools.checkGuards(exec) : decision
-  329        if (denial !== undefined) {
-  330          const { reason: denialReason, info: denialInfo } = denial
-  331          return {
 ```
 
-这段代码的职责一目了然：
-1. 先过 `tools/pre-execute` 拦截门，默认放行（`allow`），也可以返回 `ask`、`cancel` 或拒绝；
-2. 如果需要询问人工（`gate.kind === 'ask'`），调用 `this.serviceAsk` 进入审批服务；
-3. 如果被取消或被拒绝（包括最后的 `checkGuards` 守卫拦截），直接返回 `{ kind: 'post-result', ... }` 跳过工具体执行；只有全部放行，末尾才会返回 `{ kind: 'dispatch', exec }`（`pipeline.ts:344`），交给调度器放进并发池跑 `pipeline.dispatch`。
+顺着这 16 行把我们的例子代入进去：
+- **`call_1`（读文件）**进来后，`tools/pre-execute` 拦截链默认返回 `{ kind: 'allow' }`，跳过审批、再过一遍 `checkGuards` 也没被拒，函数末尾就会返回 `{ kind: 'dispatch', exec }`——意思是告诉调度器：“准入通过，可以放进并发池跑真正的工具体了。”
+- 如果某条调用在拦截门里被取消（第 322–327 行）或在 `checkGuards` 被拒（第 328 行之后包装成错误结果），`prepare` 会直接返回 `{ kind: 'post-result', exec, result }`，完全跳过工具体执行，直接等待按序落盘。
+- **`call_2`（跑 shell 命令）**则在第 314 行被权限规则拦下，拦截链返回 `{ kind: 'ask', ... }`，于是第 319 行停下来调用 `this.serviceAsk(exec, gate)`，把流程交给了审批服务。
 
-### 4.3.2 审批闭环：强制轮内成对记录与默认拒绝
+---
 
-进入审批服务后，先看外层入口 `request`（`packages/interaction/user-approval/src/index.ts:243-262`）：
+### 4.3.2 审批闭环：`ApprovalService` 如何做到成对留痕、默认拒绝与防迟到
+
+现在镜头切进 `call_2` 触发的审批服务（`packages/interaction/user-approval/src/index.ts`）。
+
+把“问用户同不同意”放进生产环境，最怕三种意外：在没有打开对话轮次时乱发审批留下孤儿事件；没有任何弹窗接管或者弹窗报错时误放行；用户已经点了取消，但过两秒旧弹窗又传来一个“同意”。
+
+先看外层入口 `request` 是怎么把“轮内约束”和“成对审计”钉死的（`user-approval/src/index.ts:243-262`）：
 
 ```ts
 # packages/interaction/user-approval/src/index.ts:243-262
@@ -140,24 +158,17 @@ LLM API 有一条非常严格的协议约束：**只要 `assistant` 消息里发
   262    }
 ```
 
-三个硬保障全在这 20 行里：不在打开的 turn 内直接抛错（第 245 行）；问之前先落 `approval/asked`（第 253 行）；拿到裁决后立刻用同一个 `id` 落 `approval/decided`（第 260 行）。
+这里的顺序不能倒置：
+1. **第 245 行先验 `turnOpen`**：把审批严格关在已打开的 turn 边界内。否则一旦进程崩溃重启，两轮对话之间多出一条孤立的 `approval/asked`，恢复逻辑根本不知道该归属哪一轮。
+2. **第 252–260 行成对落盘**：生成唯一 `id`，问人之前先写 `approval/asked`，等 `decide()` 返回最终裁决后，再用同一个 `id` 写 `approval/decided`。哪怕审批中途进程被杀，日志里也能一眼看出有一条尚未决断的审批请求。
 
-再看 `decide` 内部最关键的 fail-closed 与取消竞态（`packages/interaction/user-approval/src/index.ts:304-340` 节选）：
+真正等待用户回答的 `decide()`（`user-approval/src/index.ts:296-346`）则藏着三道极其务实的防御：
+- **策略硬短路**：如果当前会话的审批策略是 `'never'`，在分发给任何外部监听器**之前**就直接返回 `'rejected'`（第 304 行）——这样做是为了防止后面注册的高优先级监听器抢先插队放行。
+- **异常与非法值默认拒绝（fail-closed）**：审批分发被包在 `Promise.resolve().then(() => this.ctx.waterfall(..., 'approval/request', ..., () => Promise.resolve('unavailable')))` 里，连同步抛错也能接住；下游无论没人接管、抛出异常，还是返回了词表之外的奇怪字符串，一律归一为 `'unavailable'`（拒绝），绝不把失败错误地当成放行。
+- **与取消信号竞速，迟到答案自动作废**：`decide()` 用 `new Promise` 把 `answer` 和 `req.signal` 的 `abort` 事件放进同一场竞速（`user-approval/src/index.ts:328-340`）：
 
 ```ts
-# packages/interaction/user-approval/src/index.ts:304-340（核心片段）
-  304      if (this.effectivePolicy(session) === 'never') return 'rejected'
-  ...
-  314        const answer: Promise<ApprovalOutcome> = Promise.resolve().then(
-  315          () => this.ctx.waterfall(
-  316            scopeTarget(req.agent, req.agent), 'approval/request', req,
-  317            () => Promise.resolve<ApprovalOutcome>('unavailable'),
-  318          ),
-  319        ).then(
-  322          outcome => OUTCOMES.includes(outcome) ? outcome : 'unavailable',
-  325          () => 'unavailable',
-  326        )
-  327        if (signal === undefined) return await answer
+# packages/interaction/user-approval/src/index.ts:328-340
   328        return await new Promise<ApprovalOutcome>((resolve) => {
   329          const onAbort = () => {
   330            signal.removeEventListener('abort', onAbort)
@@ -166,19 +177,24 @@ LLM API 有一条非常严格的协议约束：**只要 `assistant` 消息里发
   333          signal.addEventListener('abort', onAbort, { once: true })
   334          void answer.then((outcome) => {
   335            signal.removeEventListener('abort', onAbort)
-  336            resolve(outcome)
-  337          })
-  338        })
+  336            // After an abort won the race this resolve is a settled-promise no-op:
+  337            // the late answer is discarded by construction.
+  338            resolve(outcome)
+  339          })
+  340        })
 ```
 
-这里有三个非常实用的防御细节：
-- 第 304 行：如果策略设为 `'never'`，在派发任何监听器之前直接短路返回 `'rejected'`，防止外部注册的高优先级监听器绕过禁令；
-- 第 314-326 行：把分发包进 `Promise.resolve().then(...)`，连同步抛错也能接住，任何异常或非法返回值一律归一为 `'unavailable'`（默认拒绝）；
-- 第 328-338 行：把回答和 `signal` 的 `abort` 事件放进同一个 Promise 竞速，一旦取消先触发，后续迟到的 `resolve(outcome)` 自动变成空操作被丢弃。
+因为一个 Promise 一旦 settled 就不可再改，只要用户先点了取消，`onAbort` 立刻以 `'cancelled'` 胜出并释放等待；两秒后旧 UI 弹窗哪怕再传回一个 `'allowed-once'`，第 338 行的 `resolve(outcome)` 也只是空操作，迟到的批准绝不会让已取消的 `call_2` 偷偷启动。
 
-### 4.3.3 并行执行 + 按序落盘：`commitReady` 与 `BatchSettlement`
+---
 
-调度层（`packages/core/tools/src/batch.ts`）把每个已通过 `prepare` 的工具体扔进 `inFlight` 并发池，完成后把结果填进按模型下标排列的 `slots[index]` 数组。真正负责写日志的 `commitReady` 只有 12 行（`batch.ts:135-146`）：
+### 4.3.3 并发执行与按序落盘：`inFlight` 并发池如何配合 `commitReady`
+
+回到我们的 3 个调用。假设用户批准了 `call_2`，随后 `call_3` 也顺利通过 `prepare`。现在三个调用都拿到了 `{ kind: 'dispatch', exec }`，镜头切回批调度器（`packages/core/tools/src/batch.ts`）。
+
+调度器把它们各自的 `pipeline.dispatch(exec)` 扔进并发池 `inFlight`（受 `maxParallelToolCalls` 上限控制），三个工具体开始**真正并发地重叠执行**。每个调用结束时，只做一件事：把自己的结果放进按模型下标排好的槽位数组 `slots[index]`，**绝不直接写日志**。
+
+谁来写日志？每次并发池里有任意一个调用完成（`await Promise.race(inFlight.values())`），调度器就调用一次 `commitReady()`。让我们把三个调用的完成时间代入下面这 12 行代码里走一遍（`packages/core/tools/src/batch.ts:135-146`）：
 
 ```ts
 # packages/core/tools/src/batch.ts:135-146
@@ -196,21 +212,17 @@ LLM API 有一条非常严格的协议约束：**只要 `assistant` 消息里发
   146    }
 ```
 
-每当并发池里任意一个工具结束（`Promise.race(inFlight.values())`），主循环就会调用一次 `commitReady()`：如果排在最前面的 `slots[committed]` 还没就绪，立刻 `break` 停住；一旦它就绪，就把连续已经就绪的一串结果按原本下标依次收口落盘。
+看看游标 `committed` 是怎么把“乱序完成”整理成“严格有序落盘”的：
+1. **第 10ms**：`call_3` 最快读完小文件，填入 `slots[2]`。`commitReady()` 启动，检查 `slots[0]`（`call_1`）还是 `undefined`，第 138 行直接 `break`——`call_3` 乖乖在槽位里等着，绝不抢跑；
+2. **第 50ms**：`call_1` 读完大文件，填入 `slots[0]`。`commitReady()` 跑完 `pipeline.complete` 并把 `call_1` 落盘，`committed` 推进到 `1`，一看 `slots[1]`（`call_2`）还空着，再次 `break`；
+3. **第 120ms**：`call_2` 的 shell 命令跑完，填入 `slots[1]`。`commitReady()` 进入循环，先落盘 `call_2`（`committed` → `2`），紧接着发现早已就绪的 `slots[2]`，顺手一并把 `call_3` 落盘（`committed` → `3`）。
 
-落盘本身由 `BatchSettlement` 负责（`packages/core/tools/src/batch.ts:239-265`），保证每条 `tool/result` 都用 `sourceEventSeqs` 指回当初记账的 `tool/call`：
+最终日志里的顺序依然严丝合缝是 `call_1 → call_2 → call_3`，而实际总耗时接近最慢的那一个，而不是三者相加。
+
+落盘本身由第 142 行的 `settlement.commit` 完成（`packages/core/tools/src/batch.ts:248-262`）：
 
 ```ts
-# packages/core/tools/src/batch.ts:239-265
-  239    start(block: ToolCallBlock): SessionSeq | undefined {
-  240      if (this.input.log === undefined) return undefined
-  241      const { agent, log: { turn, step } } = this.input
-  242      // oxlint-disable-next-line typescript/no-non-null-assertion -- ToolBatchInput requires agent whenever log is provided
-  243      return agent!.session.append('tool/call', {
-  244        turn, step, callId: block.id, name: block.name, arguments: block.arguments,
-  245      }).seq
-  246    }
-  247  
+# packages/core/tools/src/batch.ts:248-262
   248    commit(block: ToolCallBlock, result: ToolExecutionResult, callSeq: SessionSeq | undefined): void {
   249      if (this.input.log !== undefined) {
   250        const { agent, log: { turn, step } } = this.input
@@ -226,14 +238,23 @@ LLM API 有一条非常严格的协议约束：**只要 `assistant` 消息里发
   260          sourceEventSeqs: [callSeq!],
   261        })
   262      }
-  263      this.results.push({ callId: block.id, result })
-  264      this.contexts.push(...result.additionalContexts ?? [])
-  265    }
 ```
 
-### 4.3.4 悬空调用收口：`ToolCallRecovery` 如何区分“没跑”与“结果未知”
+留意第 258–260 行与前几章的呼应：这条 `tool/result` 一方面通过 `surfaceOp: 'append'` 正式进入第 3 章的 `Surface` 模型视图，另一方面把 `sourceEventSeqs` 牢牢锚回 4.3.1 入口记账时拿到的 `[callSeq!]`。
 
-看 `packages/core/session/src/repair.ts:116-144`，这个状态机只盯着日志里的四种事件，维护一张 `pendingCalls` 表：
+如果在执行途中用户温和地触发了取消（`signal.aborted`），调度器会先等已经在途的调用收口完毕，然后把后面尚未启动的调用逐个交给 `settlement.skip()`，按序补齐“调度前取消”的 `tool/call` 与 `tool/result`；如果并发池内部炸出调度级异常，调度器也会先执行 `await Promise.allSettled(inFlight.values())` 等所有已发出的在途任务全部落定，再向上抛出，绝不放任孤儿 Promise 在后台继续写日志。
+
+---
+
+### 4.3.4 当步骤半路翻车或进程崩溃：一套 `ToolCallRecovery` 兜底三种意外
+
+上面走完的都是调度器**自己还能控场**的路径。现在把镜头切到最坏的意外现场：假如 `call_1` 已经落盘、`call_2` 刚在 4.3.1 写下 `tool/call` 还没来得及写结果、`call_3` 连 `tool/call` 都没写过——就在这一毫秒，步骤里某个未知环节抛出了异常，或者整个 Node 进程直接被杀死了。
+
+此时批调度器已经中断，谁来把日志尾部悬空的 `call_2` 和 `call_3` 补齐，并且准确区分它们谁启动过、谁没启动过？
+
+答案不是在出错后再去翻内存里的 `slots` 数组（进程崩溃后内存早就没了），而是**早在每一步写入 `step/start` 的那一刻，主循环就已经在 `session/event` 旁边挂了一台纯靠日志驱动的“记账状态机”——`ToolCallRecovery`**。
+
+它平时什么也不改，只安静地观察流过日志的每一条事件，维护一张极小的待办表 `pendingCalls`（`packages/core/session/src/repair.ts:116-144`）：
 
 ```ts
 # packages/core/session/src/repair.ts:116-144
@@ -268,18 +289,17 @@ LLM API 有一条非常严格的协议约束：**只要 `assistant` 消息里发
   144        }
 ```
 
-关键就在第 127 行与第 133 行的配合：
-- 模型刚输出 `assistant/message` 时，`pendingCalls` 里记下了 `callId`，此时 `callSeq` 是空的；
-- 一旦真正开始执行并落盘 `tool/call`，第 133 行补上了 `entry.callSeq = event.seq`；
-- 等匹配的 `tool/result` 追加进来，第 141 行把它从表里删掉。
+把刚才翻车的瞬间喂给这台状态机，账本里的变化一目了然：
+1. 看到 `assistant/message`（第 124–130 行）：把 `call_1`、`call_2`、`call_3` 依次记入 `pendingCalls`，此时三者的 `callSeq` 全都是 `undefined`；
+2. 看到 `call_1` 的 `tool/call` 再看到它的 `tool/result`（第 136–143 行）：核对 `surfaceOp === 'append'` 且 `turn`、`step` 完全匹配后，把 `call_1` 销账删除；
+3. 看到 `call_2` 的 `tool/call`（第 131–135 行）：给 `call_2` 补上 `entry.callSeq = event.seq`；
+4. 随后意外发生，`call_2` 没等到结果，`call_3` 甚至没见过 `tool/call`。
 
-因此，在输出合成结果时（`repair.ts:169-196`），只需要判断 `const started = callSeq !== undefined`：
-- `started === false` → 生成 `TOOL_NOT_STARTED` 错误结果（不带 `sourceEventSeqs`），文案明确告知模型工具没启动过；
-- `started === true` → 生成 `TOOL_OUTCOME_UNKNOWN` 错误结果，并带上 `sourceEventSeqs: [callSeq]`，提醒模型不要盲目重试。
+这时只要调用 `toolRecovery.results()`（`repair.ts:169-196`），它按 `Map` 插入顺序（也就是模型原本的提出顺序）遍历剩下的 `pendingCalls`，靠一个布尔值 `const started = callSeq !== undefined` 精确分道扬镳：
+- **`call_2`（`started === true`）**：合成一条带错误码 `TOOL_OUTCOME_UNKNOWN` 的 `tool/result`，并用 `sourceEventSeqs: [callSeq]` 指向它的 `tool/call`，文案明确提醒模型“该调用已启动但结果未知，不要盲目重试”；
+- **`call_3`（`started === false`）**：合成一条带错误码 `TOOL_NOT_STARTED` 的 `tool/result`，文案明确告知模型“尚未启动，可安全重试”。
 
-### 4.3.5 挂回主循环：实时失败如何即时补盘
-
-在 `agent.ts` 的 `turn()` 主循环里，每当写入 `step/start`，立刻挂上一个 `ToolCallRecovery` 实例监听 `session/event`；如果这一步中途抛错，在重新抛出之前把未销账的调用一次性补齐（`packages/core/agent-loop/src/agent.ts:366-377`）：
+在在线执行路径里，这套补盘逻辑直接挂在主循环 `turn()` 的 `catch` 块中（`packages/core/agent-loop/src/agent.ts:366-377`）：
 
 ```ts
 # packages/core/agent-loop/src/agent.ts:366-377
@@ -297,7 +317,14 @@ LLM API 有一条非常严格的协议约束：**只要 `assistant` 消息里发
   377            throw error
 ```
 
-崩溃重启后的恢复流程（`interruptedTurnClosers`）和会话分叉（`buildForkSeed`）调用的也是这同一个 `ToolCallRecovery`，确保在线异常处理和离线崩溃恢复的语义完全一致。
+如果连补写恢复事件自己都失败了，第 375 行会用 `AggregateError` 把原始异常和恢复异常一起向上抛出，不掩盖真正的根因。
+
+更妙的是，因为 `ToolCallRecovery` 只依赖日志事件而不依赖任何内存调度态，**同一套状态机无缝服务了三个场景**：
+1. 上面看到的**实时异常收口**（`turn()` 边跑边监听）；
+2. **进程崩溃重启后的离线恢复**（`interruptedTurnClosers` 把磁盘上的断尾日志喂一遍 `observe`，立刻吐出同样的闭合事件）；
+3. **从打开的轮次中分叉新会话**（`buildForkSeed` 把父日志喂一遍 `observe`，为子分支补齐未决调用）。
+
+无论程序以哪种方式中断，日志里的每一条 `tool-call` 最终都有配对的 `tool/result`，而且给模型的错误语义完全一致。
 
 ---
 

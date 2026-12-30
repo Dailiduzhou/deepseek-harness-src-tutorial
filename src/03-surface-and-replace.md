@@ -75,97 +75,17 @@
 
 ## 3.3 落到 DeepSeek Harness 源码里怎么实现
 
-带着上面的清晰心智模型，我们把源码拆成四个短切片，逐一验证它们是如何落地的。
+为了看清这套两段式视图机制是怎么在真实代码里转起来的，我们接着 3.2 节那个具体例子，**按真实调用的时间顺序从外到内走完一遍**：
 
-### 3.3.1 只读规划：`planSurfaceEvent` 守住所有不变量
+> 此刻物理日志里有 `0..5` 共 6 条事件，模型视图 `nodes` 是 `[0, 1, 2, 3, 4, 5]`。主循环刚进入下一步准备阶段（`agent/pre-step`），上下文压缩插件算好了一份摘要，准备把 `[1..4]` 四条历史替换成一条新的检查点消息。
 
-在 `packages/core/session-store/src/surface.ts` 中，任何一条即将入库的事件都要先过 `planSurfaceEvent`。先看它对 `append` 和 `replace` 的核心分流与校验（`surface.ts:216-231`）：
+下面顺着这次写入经过的四道关卡，逐段拆解源码。
 
-```ts
-# packages/core/session-store/src/surface.ts:216-231
-  216    if (surfaceOp === undefined) return
-  217    if (surfaceOp === 'append') {
-  218      return { kind: 'append', seq: event.seq }
-  219    }
-  220    const range = replacementRange(state, surfaceOp)
-  221    assertSourceEventReferences(event, range.shadowedSeqs)
-  222    assertToolResultRewrite(event, range.shadowedSeqs, read)
-  223    assertSystemHeadRewrite(event, state, range.startIdx, range.shadowedSeqs, read)
-  224    return {
-  225      kind: 'replace',
-  226      seq: event.seq,
-  227      start: surfaceOp.startSeq,
-  228      end: surfaceOp.endSeq,
-  229      ...range,
-  230    }
-  231  }
-```
+---
 
-在这之前（`surface.ts:194-215`），它还会先校验事件序号连续（`event.seq === expectedSeq`）、元数据格式合法（如果某条消息事件漏传了 `surfaceOp` 直接拒收）以及扩展投影定义存在。到了 `replace` 分支，连续四道断言全部跑完才产出计划：
-- `replacementRange`：确认 `startSeq` 和 `endSeq` 确实在当前活跃的 `state.nodes` 中，且起止合法；
-- `assertSourceEventReferences`：强制 `event.sourceEventSeqs` 必须包含全部被遮蔽的 `shadowedSeqs`；
-- `assertToolResultRewrite`：守住工具结果改写的协议约束；
-- `assertSystemHeadRewrite`（`surface.ts:175-182`）：保护 `nodes[0]` 的系统提示词——如果要改写第 0 号节点，新事件也必须是 `system/message` 且只覆盖这 1 个节点，杜绝压缩时误把 system prompt 一起吞掉。
+### 3.3.1 起点：压缩插件怎样发出一次“逻辑替换”？
 
-### 3.3.2 确定性应用：`applySurfacePlan` 一行完成替换
-
-校验通过后，`applySurfacePlan` 执行真正的状态更新（`packages/core/session-store/src/surface.ts:248-262`）：
-
-```ts
-# packages/core/session-store/src/surface.ts:248-262
-  248    state: SurfaceFoldState,
-  249    plan: SurfacePlan | undefined,
-  250  ): SurfaceFoldReplacement | undefined {
-  251    if (plan?.kind === 'append') {
-  252      state.nodes.push(plan.seq)
-  253    } else if (plan?.kind === 'replace') {
-  254      state.nodes.splice(plan.startIdx, plan.endIdx - plan.startIdx + 1, plan.seq)
-  255      state.replaceGeneration += 1
-  256      state.contentGeneration += 1
-  257    } else if (plan?.kind === 'project') {
-  258      for (const [seq, message] of plan.messages) state.projectedMessages.set(seq, message)
-  259      state.projections.add(plan.projection)
-  260      state.contentGeneration += 1
-  261    }
-  262    if (plan?.kind !== 'replace') return
-```
-
-整套逻辑异常克制：
-- `append` 就是 `state.nodes.push(plan.seq)`；
-- `replace` 就是第 254 行那一句 `state.nodes.splice(...)`，紧接着递增 `replaceGeneration` 和 `contentGeneration`；
-- `project` 则支持插件在不改动 `nodes` 结构的情况下对已有消息做投影覆盖，同样递增 `contentGeneration` 让缓存失效。
-
-### 3.3.3 卡在写入总闸：`Session.commit`
-
-这套校验挂在什么位置？正是第 1 章提到的 `Session.append` 内部的 `commit` 方法（`packages/core/session-store/src/index.ts:481-494`）：
-
-```ts
-# packages/core/session-store/src/index.ts:481-494
-  481    private commit(event: SessionEvent, entry: SessionEntry | undefined): void {
-  482      this.surfaceManager.validateNext(event)
-  483  
-  484      if (entry !== undefined) entry.appending = true
-  485      try {
-  486        const callbackArgs: unknown[] = [this, event]
-  487        const callbacks = entry === undefined
-  488          ? undefined
-  489          : collectSessionCallbacks(entry.emitCtx, [entry.carrier, 'session/event', ...callbackArgs])
-  490        this.log.push(event)
-  491        this.data.append([event])
-  492        if (entry !== undefined && callbacks !== undefined) {
-  493          invokeContainedSessionObservers(entry.emitCtx, 'session/event', entry.id, callbackArgs, callbacks)
-  494        }
-```
-
-留意这四步的严格先后次序：
-1. **先校验**（第 482 行）：`validateNext(event)` 失败直接抛异常，下面三行完全不会执行，非法事件进不了日志；
-2. **再写内存日志**（第 490 行：`this.log.push(event)`）；
-3. **再写数据层**（第 491 行：`this.data.append([event])`，内部应用 surface 更新并持久化）；
-4. **最后同步通知观察者**（第 492-494 行），而且包在异常隔离里，单个观察者报错不会破坏已提交的日志状态。
-
-### 3.3.4 实战例子：上下文压缩插件如何调用这套机制
-
-在每一步进入 `step/start` 之前（`agent/pre-step` 阶段），压缩插件算好摘要后，只需要按顺序调用两次 `session.append`（`packages/compaction/compaction-basic/src/region.ts:749-769`）：
+站在业务插件的视角，改写模型历史并不需要调用什么神秘的内部删改接口，只需要像写普通日志一样，按顺序调用两次 `session.append`（`packages/compaction/compaction-basic/src/region.ts:749-769`）：
 
 ```ts
 # packages/compaction/compaction-basic/src/region.ts:749-769
@@ -192,7 +112,133 @@
   769    })
 ```
 
-看最后 4 行就能体会解耦的效果：压缩插件先写一条不进模型视图的 `compaction/summary` 留存统计和元数据，再写一条带 `surfaceOp: { op: 'replace', startSeq: start, endSeq: end }` 的 `user/message` 检查点，并把 `startEvent.seq`、`summaryEvent.seq` 和全部 `shadowedSeqs` 填进 `sourceEventSeqs`。图片卸载也是完全一样的写法——不需要改 `Session` 内核一行代码。
+这两次追加的分工非常清晰，缺一不可：
+1. **第一次追加（第 749–765 行，例子里的事件 `6`）**：写入 `compaction/summary`。注意它**没有传第三个参数 `surfaceOp`**，说明这是一条纯审计记录——它会被永久记进物理日志，保存摘要正文、被遮蔽区间、压缩耗费的模型和 token 用量，但永远不会进入模型视图 `nodes`。
+2. **第二次追加（第 766–769 行，例子里的事件 `7`）**：写入真正要给模型看的检查点 `user/message`。关键就在第三个选项对象：
+   - `surfaceOp: { op: 'replace', startSeq: start, endSeq: end }` 明确告诉 `Session`：把当前视图里的 `[1..4]` 闭区间摘掉，原位换成我自己（事件 `7`）；
+   - `sourceEventSeqs` 把压缩开始事件、刚落盘的 `summaryEvent.seq`（`6`）以及全部被遮蔽的 `shadowedSeqs`（`[1, 2, 3, 4]`）一并挂上，留出完整的溯源链。
+
+图片卸载等其他改写历史的能力也是完全一样的写法——对存储内核而言，它们都只是向 `session.append` 提交一条带 `replace` 指令的事件。
+
+那么问题来了：万一某个插件算错了区间（比如不小心把 `startSeq` 设成了 `0`，想把系统提示词一起吞掉），或者 `sourceEventSeqs` 漏写了某条被遮蔽的编号，事件 `7` 冲进 `Session` 时，会在哪里被拦下来？
+
+---
+
+### 3.3.2 写入总闸：`Session.commit` 保证“先校验、再落盘、最后通知”
+
+顺着第 766 行的 `session.append(...)` 往下钻，就来到了第 1 章见过的 `Session` 写入口。`append` 先把载荷拍成不可变快照，并按当前日志长度分配连续编号 `seq = 7`，随后立刻把这条候选事件交给 `this.commit(event, entry)`（`packages/core/session-store/src/index.ts:481-501`）：
+
+```ts
+# packages/core/session-store/src/index.ts:481-501
+  481    private commit(event: SessionEvent, entry: SessionEntry | undefined): void {
+  482      this.surfaceManager.validateNext(event)
+  483
+  484      if (entry !== undefined) entry.appending = true
+  485      try {
+  486        const callbackArgs: unknown[] = [this, event]
+  487        const callbacks = entry === undefined
+  488          ? undefined
+  489          : collectSessionCallbacks(entry.emitCtx, [entry.carrier, 'session/event', ...callbackArgs])
+  490        this.log.push(event)
+  491        this.data.append([event])
+  492        if (entry !== undefined && callbacks !== undefined) {
+  493          invokeContainedSessionObservers(entry.emitCtx, 'session/event', entry.id, callbackArgs, callbacks)
+  494        }
+  495      } finally {
+  496        if (entry !== undefined) {
+  497          entry.appending = false
+  498          if (entry.detachRequested && entry.announcement !== 'dispatching') entry.detach()
+  499        }
+  500      }
+  501    }
+```
+
+这 21 行把一条事件的生死锁死在四个绝不能颠倒的同步步骤里：
+1. **第 482 行先体检**：在碰 `this.log` 之前，先调用 `this.surfaceManager.validateNext(event)`。只要校验抛出异常，函数当场中断——内存日志、磁盘存储和观察者全都不受丝毫影响，非法事件根本进不了门。
+2. **第 490 行入内存日志**：校验过关后，才执行 `this.log.push(event)`，事件 `7` 正式成为物理真相的一部分。
+3. **第 491 行落盘并应用视图**：调用 `this.data.append([event])`，把事件交给底层数据层持久化，并正式执行视图切换。
+4. **第 492–494 行同步通知观察者**：最后把事件广播给所有 `session/event` 监听器（例如 UI 更新或第 4 章会见到的恢复状态机），并且做异常隔离——即便某个观察者抛了错，也不会破坏已经落盘的日志状态。
+
+---
+
+### 3.3.3 只读体检：`planSurfaceEvent` 在改视图前设下的四道硬闸门
+
+现在进入第 482 行 `validateNext(event)` 背后的核心规划函数 `planSurfaceEvent`（`packages/core/session-store/src/surface.ts`）。它遵守一条铁律：**全程只读、不改任何状态，只负责把所有不变量检查完并产出一份变更计划**。
+
+在进入具体分支之前（`surface.ts:194-215`），它先做三项通用体检：确认 `event.seq === expectedSeq`（序号不能断档）、用 `validateSurfaceMetadata` 检查事件类型与 `surfaceOp` 匹配（比如某条消息事件漏传了 `surfaceOp` 直接拒收），以及确认插件自有投影定义已加载。通过之后，才走到 `append` 与 `replace` 的核心分流（`surface.ts:216-231`）：
+
+```ts
+# packages/core/session-store/src/surface.ts:216-231
+  216    if (surfaceOp === undefined) return
+  217    if (surfaceOp === 'append') {
+  218      return { kind: 'append', seq: event.seq }
+  219    }
+  220    const range = replacementRange(state, surfaceOp)
+  221    assertSourceEventReferences(event, range.shadowedSeqs)
+  222    assertToolResultRewrite(event, range.shadowedSeqs, read)
+  223    assertSystemHeadRewrite(event, state, range.startIdx, range.shadowedSeqs, read)
+  224    return {
+  225      kind: 'replace',
+  226      seq: event.seq,
+  227      start: surfaceOp.startSeq,
+  228      end: surfaceOp.endSeq,
+  229      ...range,
+  230    }
+  231  }
+```
+
+把我们例子里的事件 `6` 和事件 `7` 依次代进去，每一行都各司其职：
+- **事件 `6`（`compaction/summary`）**：没有带 `surfaceOp`，在第 216 行直接 `return undefined`，跳过视图更新；
+- **普通对话消息**：`surfaceOp === 'append'`，在第 218 行产出极简计划 `{ kind: 'append', seq }`；
+- **事件 `7`（替换检查点）**：走到第 220–223 行，必须连过四道专门为 `replace` 设下的硬闸门：
+  1. **`replacementRange`（第 220 行）**：在当前活跃的 `state.nodes`（`[0, 1, 2, 3, 4, 5]`）里查找 `startSeq = 1` 和 `endSeq = 4` 的下标位置（`startIdx = 1, endIdx = 4`），顺便提取出这段闭区间上真实被遮蔽的编号 `shadowedSeqs = [1, 2, 3, 4]`。如果某个端点已经不在当前视图里（例如之前早就被另一次压缩遮蔽掉了），直接抛错拒绝。
+  2. **`assertSourceEventReferences`（第 221 行）**：拿着算出来的 `[1, 2, 3, 4]` 去核对事件自带的 `sourceEventSeqs`。只要漏写了一个被遮蔽编号，立刻拒收，确保事后审计永远能对上账。
+  3. **`assertToolResultRewrite`（第 222 行）**：校验涉及工具结果的改写是否符合协议约束，防止把工具调用上下文拆残。
+  4. **`assertSystemHeadRewrite`（第 223 行，定义在 `surface.ts:175-182`）**：专门死守 `nodes[0]` 的系统提示词——如果压缩插件算错了边界，试图把位于第 0 位的 `system/message` 一起替换掉，这里会当场拦截，只允许用另一条 `system/message` 精准改写单独那 1 个头节点。
+
+四道闸门全部放行，`planSurfaceEvent` 才把算好的下标和替换元数据打包成 `{ kind: 'replace', seq: 7, startIdx: 1, endIdx: 4, ... }` 交出去。
+
+---
+
+### 3.3.4 原子生效与联动缓存：`applySurfacePlan` 一行完成视图换代
+
+回到 `Session.commit` 第 491 行的 `this.data.append([event])`。既然计划已经通过了全部前置体检，真正落地视图变更的 `applySurfacePlan` 就不再需要任何复杂校验，干脆利落地把状态切换做完（`packages/core/session-store/src/surface.ts:247-269`）：
+
+```ts
+# packages/core/session-store/src/surface.ts:247-269
+  247  function applySurfacePlan(
+  248    state: SurfaceFoldState,
+  249    plan: SurfacePlan | undefined,
+  250  ): SurfaceFoldReplacement | undefined {
+  251    if (plan?.kind === 'append') {
+  252      state.nodes.push(plan.seq)
+  253    } else if (plan?.kind === 'replace') {
+  254      state.nodes.splice(plan.startIdx, plan.endIdx - plan.startIdx + 1, plan.seq)
+  255      state.replaceGeneration += 1
+  256      state.contentGeneration += 1
+  257    } else if (plan?.kind === 'project') {
+  258      for (const [seq, message] of plan.messages) state.projectedMessages.set(seq, message)
+  259      state.projections.add(plan.projection)
+  260      state.contentGeneration += 1
+  261    }
+  262    if (plan?.kind !== 'replace') return
+  263    return {
+  264      seq: plan.seq,
+  265      start: plan.start,
+  266      end: plan.end,
+  267      shadowedSeqs: plan.shadowedSeqs,
+  268    }
+  269  }
+```
+
+代入事件 `7` 的计划（`startIdx = 1, endIdx = 4, seq = 7`）：
+- **第 254 行**：`state.nodes.splice(1, 4, 7)` 这一行代码瞬间把活跃视图从 `[0, 1, 2, 3, 4, 5]` 改写成 `[0, 7, 5]`，而物理日志 `this.log` 里依然完好保留着全部 8 条事件 `0..7`；
+- **第 255–256 行**：`replaceGeneration` 和 `contentGeneration` 同步加一（`0 → 1`）。这个不起眼的整数递增，正好把第 3 章和第 2 章严丝合缝地扣在了一起：
+  - 紧接着进入下一步准备发请求时，第 2 章的 `deriveMessages()` 发现 `surface.contentGeneration !== this.derivedGeneration`，自动清空旧缓存，按新的 `[0, 7, 5]` 重新派生消息列表；
+  - `buildRequest()` 也发现 `this.requestSurfaceGeneration !== surfaceGeneration`，自动把 `startsSeries` 置真，在 `request/header` 中明确记下这里开启了新的消息系列。
+- 顺带一提第 257–260 行的 `project` 分支：如果某个插件不想增删 `nodes` 里的节点，只想对已有历史节点做内容投影覆写，同样走这一套 `plan / apply` 通道，并靠递增 `contentGeneration` 触发下游缓存重建。
+
+到这里，一次“不删物理日志、只改模型视角”的历史压缩就完成了从插件发起、总闸校验、只读体检到原子生效和缓存联动的完整闭环。
 
 ---
 
