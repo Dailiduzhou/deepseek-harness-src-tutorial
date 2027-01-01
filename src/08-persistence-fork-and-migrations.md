@@ -24,45 +24,27 @@
 
 ---
 
-## 8.2 应该怎么设计：句柄所有权、准备/发布分离与流式迁移链
+## 8.2 应该怎么设计：管住谁能写、读旧文件别改盘、大文件流着迁
 
-DeepSeek Harness 的持久化架构围绕四根支柱重构了整个落盘边界：
+先把底层接口名放一边，看看 DeepSeek Harness 怎么用四条简单直接的规则同时摆平上面四个难题：
 
-### 支柱 1：每会话唯一入口——`SessionHandle` 与单写者所有权
+1. **给每个会话发一把专属的“读写门禁卡”**：存储层不再暴露“随便传个会话 ID 就能往里写”的全局函数，而是要求先打开会话、拿到一个带权限（只读或读写）的句柄。同一个会话同一时刻只允许存在一个写句柄，跨进程再由写租约兜底；同时把“先收下事件（`append`）”和“真正落盘抗崩溃（`flush`）”明确分开，且读取绝不吐出崩溃撕裂的半行残尾。
+2. **分叉时先等父会话把手里的数据落盘，再切前缀**：从父会话的第 `N` 条事件分叉时，存储后端必须先等父会话活跃写者把已收下的事件全部落盘，确认父日志确实够长后，再共享或复制前 `N` 条并紧接子会话自己的起始事件；普通手动分叉彻底独立，不保留子代理血缘。
+3. **旧格式升级像工厂流水线一样逐条流着转**：历史版本的磁盘文件永远保持只读不改写；相邻版本之间各建一段流式转换通道，读一条事件或一块紧凑压缩记录就直接转换并往下一棒吐出，绝不先把百兆旧文件整份展开成内存数组。
+4. **把“只读看旧历史”和“继续写旧历史”彻底拆成两步**：打开旧版本会话时，先在内存里流式解码验证（不拿写锁、不建临时文件，只读磁盘也能秒开）；只有真正以**写模式**打开时，才抢占写租约、把转换结果流式写进临时文件校验，最后排他发布成当前版本的新文件，旧文件一字节不动。
 
-存储服务 `SessionPersistence` 不再暴露全局的按 ID 写入方法，核心存取收敛为 `create` / `open` / `stat` / `list` / `flush`。无论是创建还是打开，返回的都是持有会话身份与权限（`access: 'read' | 'write'`）的 **`SessionHandle`**。
-- 读写共用同一句柄接口，读句柄上调用写操作会在运行时抛出 `SessionReadOnlyError`；
-- 同一会话的第二个写打开会被立刻以 `SessionAlreadyOwnedError` 拒绝，跨进程由写租约（lease）守护；
-- 明确区分可见性与耐久性：`create` 后进程内立刻可见，物理物化可延迟到首次 `append` 或 `flush`；**`append` 只保证尽力接收（best-effort），`flush` 才是真正的崩溃耐久屏障**；`read` 保证永远不返回撕裂的物理残尾，且同一句柄上的重复读绝不会看到比之前更旧的状态。
-
-### 支柱 2：原子前缀交接的 `parentSource` Fork 协议
-
-创建分叉会话时，`SessionPersistence.create` 接收 `parentSource: { sessionId, endSeq, continuation }`：
-- 后端**先等待父会话的活跃写者把已接受的事件全部落盘**，再校验父日志确实至少存有 `endSeq` 个事件；
-- 然后共享或复制父日志的前 `endSeq` 个事件，并在其后紧接子会话自己的 `continuation`（若 `header.isSeeded` 为真，以 `session/end-seed` 开头），全部落定后才返回子写句柄；
-- `inheritedEventCount` 与 `isSeeded` 存放在 header / 存储元数据里，不混进事件日志；普通 fork 不记录源 ID（彻底独立，避免被误认成 subagent），`origin` 只做粗粒度分类（`subagent` / `side` / `rewind`）。
-
-### 支柱 3：相邻不可变迁移边 + 有状态流式 `Stage`
-
-当前会话格式版本为 **`SESSION_FORMAT_VERSION = 4`**，已发布的旧代际文件永远不可原地改写。每条相邻版本升级边（如 V0→V1、V1→V2、V2→V3、V3→V4）都声明为一个不可变的 `SessionFormatMigration`，由 `CompiledSessionFormatChain` 在构造期校验无缺口连续链：
-- 每次还原时，每条边创建独立的**有状态流式 `SessionFormatMigrationStage`**；
-- 逐行读取物理日志，单条事件走 `transformEvent`，打包的紧凑事件块直接走 `transformRun`——**无需先把压缩块展开成百万级事件数组**，同步向下游发射目标事件或目标块；
-- 到达文件尾调用 `finish()`，返回转换后精确的新继承切点 `inheritedEventCount`。
-
-### 支柱 4：历史格式的“准备（Prepare）与发布（Publish）分离”
-
-处理旧版本磁盘文件时，把**只读解码验证**和**写盘发布新代际**彻底切开：
+下面这张图把打开会话时的读写分道一次画清：
 
 ```mermaid
 flowchart TD
-    O["open(id, access)"] --> F{"磁盘上是历史格式吗？\n(sourceVersion < currentVersion)"}
-    F -- "否 (已是当前版本)" --> CUR["直接返回读或写句柄"]
-    F -- "是 (历史格式)" --> PREP["prepareJsonlMigration()\n只读稳定快照 → 流式 Stage 链解码\n产出 PreparedJsonlMigration (含幂等 publish)"]
-    PREP --> ACC{"本次打开模式"}
-    ACC -- "access = 'read'" --> RH["返回带 primed 状态的读句柄\n(不拿写租约、不碰磁盘、只读介质可用)"]
-    ACC -- "access = 'write'" --> WL["claimWrite + acquireLease\n调用幂等 publish()"]
-    WL --> PUB["流式编码到同目录临时文件 → fsync\n→ Worker 校验 → 核对源身份\n→ 排他发布 session.vN.jsonl\n(源文件路径、字节与 inode 保持不变)"]
-    PUB --> WH["返回当前代际写句柄"]
+    O["打开一个历史会话 (只读 或 读写)"] --> F{"磁盘文件是旧版本格式吗？"}
+    F -- "否（已是当前版本）" --> CUR["直接返回读句柄或写句柄"]
+    F -- "是（历史版本）" --> PREP["第一步：只读准备\n拍稳定快照 → 逐条流式迁移解码\n（内存拿到逻辑结果，绝不碰磁盘）"]
+    PREP --> ACC{"本次打开权限"}
+    ACC -- "只读打开" --> RH["直接返回读句柄\n（不抢写锁、不建临时文件，只读目录可用）"]
+    ACC -- "读写打开" --> WL["第二步：持租约发布\n占进程写权 + 抢跨进程写租约"]
+    WL --> PUB["流式写同目录临时文件 → fsync\n→ Worker 校验 → 核对源文件未变\n→ 排他发布新版文件（旧文件字节与 inode 不动）"]
+    PUB --> WH["返回当前版本的写句柄"]
 ```
 
 ---
@@ -114,7 +96,7 @@ flowchart TD
 这个接口短小却把所有权契约钉得死死的：
 - `header` 在 `create`/`open` 时就已固定不可变，`inheritedEventCount` 作为配套存储元数据与日志正文同行，不污染可重放事件本身；
 - `read()` 承诺两个极强的读一致性保证：**绝不吐出崩溃撕裂的半行物理尾部**，且同一句柄多次读取单调不回退；
-- 写权限完全收敛在 `access === 'write'` 的句柄上，后端按 ID 把事件路由到有界 write-behind 窗口，直到 `flush()` 才跨过崩溃耐久屏障。
+- 写权限完全收敛在 `access === 'write'` 的句柄上（对读句柄调用写方法会在运行时抛出 `SessionReadOnlyError`，重复写打开同一会话抛出 `SessionAlreadyOwnedError`），后端按 ID 把事件路由到有界 write-behind 窗口，直到 `flush()` 才跨过崩溃耐久屏障。
 
 ---
 
@@ -153,7 +135,7 @@ flowchart TD
 
 ### 8.3.3 流式迁移的积木：`SessionFormatMigrationStage`
 
-场景进入第 3 步：磁盘上躺着一份历史版本日志（比如几十 MB 的旧版本文件）。为了避免整份数组展开引发 OOM，每一条相邻版本升级边都实现这个有状态流式接口（`packages/session/session-format/src/types.ts:134-157`）：
+场景进入第 3 步：磁盘上躺着一份历史版本日志（当前格式版本为 `SESSION_FORMAT_VERSION = 4`，相邻版本升级边由 `CompiledSessionFormatChain` 在构造期校验连续无缺口）。为了避免整份数组展开引发 OOM，每一条相邻版本升级边都实现这个有状态流式接口（`packages/session/session-format/src/types.ts:134-157`）：
 
 ```ts
 # packages/session/session-format/src/types.ts:134-157

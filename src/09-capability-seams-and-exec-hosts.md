@@ -23,37 +23,34 @@
 
 ---
 
-## 9.2 应该怎么设计：能力接缝（Capability Seams）与执行世界边界
+## 9.2 应该怎么设计：把“去哪干活”从工具里抽出来
 
-DeepSeek Harness 把“文件在哪、进程在哪、沙箱规则在哪”从全部工具实现里抽出来，收敛为三条彼此正交的能力接缝：
+先不急着背接口签名，核心设计其实围绕三条彼此独立的边界展开：
 
-- **`FileSystem`（`ctx.fs`）**：提供文件解析、读写、编辑、补丁、删除、移动和监视。消费方只展示 `displayPath`，**严禁解析不透明的 `FsTarget.targetKey` 与 `version`**；当需要把文件交给同一执行世界里的子进程打开时，必须调用 `processPath(target)`；当试图把 Harness 宿主机上的绝对路径映射到当前执行世界时，通过 `processPathFromHostPath(hostPath)` 显式查询（默认返回 `undefined`——不共享文件系统就绝不瞎猜）。文件访问策略则通过 `fs/*` 拦截链（`waterfall`）挂接，不往服务上乱堆方法。
-- **`SubprocessRuntime`（`ctx.subprocess`）**：只暴露最纯粹的执行世界原语——`resolveExecutable`（解析可执行文件，拒绝模糊相对路径）、`terminalEnvironment`（探测平台与默认 shell）、`spawn`（接收完整显式 spec，不在接缝内偷偷填默认值）与 `spawnTerminal`。命令超时、拆卸阶梯和输出渲染全部归上层消费方自己管理。
-- **执行宿主注册表（`ctx.execHosts`）与共享 `fileOperation` 规则**：
-  - 本地 `fs-local` 和远端守护进程 `fs-exec-host` **运行的是同一份 `fileOperations` 业务代码**——远端通过 `ctx.execHosts.define()` 把它发布到守护进程，因此本地与远端的文件读写和编辑规则不会分叉；
-  - 每次变更操作（写、编辑、补丁、删、移）都随当次调用携带 `sandboxPolicy` 一起送到目标端，守护进程按自己的真实路径执行围栏，越权拒绝统一映射为 `FS_SANDBOX_DENIED`；
-  - 执行宿主握手时显式协商协议版本与沙箱能力——如果守护进程缺少可用的命令沙箱 runner，受限运行中的文件围栏依然生效，但其中试图启动的命令会直接以 `SANDBOX_UNAVAILABLE` 拒绝（fail-closed），绝不降级成无约束执行。
+1. **文件抽象把“给人看的路径”和“目标机真路径”彻底切开**：工具不再直接调用本机文件 API，而是先通过文件服务把路径解析成一个不透明句柄，日常读写全凭这个句柄；只有当需要把文件交给**同一台机器上的子进程**打开时，才显式换取该执行世界里的绝对路径；如果宿主机和远端机不共享硬盘，默认直接拒绝把宿主机路径映射到远端，不猜、不硬拼。
+2. **进程抽象只做三件最基础的原语**：在目标机器上定位可执行文件（拒绝含糊的相对路径）、探测目标机的操作系统与默认 shell、以及按显式参数启动进程。至于超时控制、优雅终止和输出渲染，全部留给上层工具自己管，不在底层接缝里承诺兑现不了的行为。
+3. **本机与远端共享同一套编辑规则，沙箱策略跟着每次写操作送到目标端**：本机和远端守护进程运行的是同一份文件读写业务代码，避免两边行号切分和编辑行为分叉；但每次修改文件时，必须把本次的沙箱策略一并送到目标端，由目标机解析真实路径后再做越权拦截——如果目标端握手时缺少可用的命令沙箱能力，受限命令直接拒绝执行（fail-closed），绝不降级裸奔。
 
 整条抽象与迁移路径可以一图看全：
 
 ```mermaid
 flowchart TD
-    T["上层工具与子系统\nread / write / edit / bash / PTY / LSP / PTC\n(只依赖抽象接缝，不含远程分支)"]
-    SEL{"tool-fs 按 exec.host 选择文件入口"}
-    FS["ctx.fs (FileSystem)\nresolve / processPath / read / write"]
-    EH["ctx.execHosts → ExecHostFiles (fs-exec-host)\n共享 fileOperations，变更随调用携带 sandboxPolicy\n目标端执行沙箱围栏 → FS_SANDBOX_DENIED"]
-    SP["ctx.subprocess (SubprocessRuntime)\nresolveExecutable / terminalEnvironment / spawn"]
+    T["上层工具与子系统\nread / write / edit / bash / PTY / LSP / PTC\n（只依赖抽象接缝，不含任何远程 if 分支）"]
+    SEL{"文件工具按调用目标选择入口"}
+    FS["文件接缝 (ctx.fs)\n解析句柄 / 读写编辑 / 换取同机进程路径"]
+    EH["远端守护进程旁路 (ctx.execHosts)\n共享文件编辑规则，写操作随调用携带沙箱策略\n由目标端按真实路径执行围栏"]
+    SP["进程接缝 (ctx.subprocess)\n定位可执行文件 / 探测默认 shell / 启动进程"]
 
     T --> SEL
-    SEL -- "无 exec.host" --> FS
-    SEL -- "有 exec.host" --> EH
+    SEL -- "默认执行世界" --> FS
+    SEL -- "指定 exec-host" --> EH
     T --> SP
 
-    FS --> L1["本机执行世界\nfs-local (运行共享 fileOperations)"]
-    FS --> S1["SSH 远端执行世界\nSshFileSystem (依赖 ctx.ssh + sandbox-ssh)\nprocessPathFromHostPath = undefined"]
+    FS --> L1["本机文件实现\n（共享文件业务规则）"]
+    FS --> S1["SSH 远端文件实现\n（经 SSH 通道与远端沙箱策略协作）"]
 
     SP --> L2["本机进程运行时"]
-    SP --> S2["SSH 远端进程运行时\nSshSubprocessRuntime → RemoteProcess\n断线不自动重放未确认操作"]
+    SP --> S2["SSH 远端进程运行时\n（断线不自动重放未确认操作）"]
 ```
 
 ---
@@ -185,7 +182,7 @@ flowchart TD
 ```
 
 拆解这 29 行里的三个设计要点：
-1. **读与写分道携带策略（第 205–217 行）**：所有只读操作复用同一个 `reads = operations(undefined)`；而 `writeText`、`writeBytes`、`editText`、`patchText`、`deleteFile`、`moveFile` 六个变更方法，每次调用都把当次的 `sandboxPolicy` 放进 `options.sandbox` 发给远端 `runner`，由守护进程按目标机真实路径执行沙箱围栏，拒绝时由 `runError` 映射为 `FS_SANDBOX_DENIED`；
+1. **读与写分道携带策略（第 205–217 行）**：所有只读操作复用同一个 `reads = operations(undefined)`；而 `writeText`、`writeBytes`、`editText`、`patchText`、`deleteFile`、`moveFile` 六个变更方法，每次调用都把当次的 `sandboxPolicy` 放进 `options.sandbox` 发给远端 `runner`，由守护进程按目标机真实路径执行沙箱围栏，拒绝时由 `runError` 映射为 `FS_SANDBOX_DENIED`（若握手协商时远端缺少命令沙箱 runner，受限命令会以 `SANDBOX_UNAVAILABLE` 直接拒绝，绝不降级为无约束执行）；
 2. **用 `handle + NUL + realpath` 防止跨宿主碰撞（第 203 行）**：`keyOf` 把目标宿主句柄和远端真实路径用 `\u0000` 拼成不透明 `targetKey`，即使两个远端容器里都有 `/workspace/a.ts`，它们的 `targetKey` 也绝不会撞车；
 3. **工具层按 `exec.host` 走旁路并共享文件业务规则**：注意 `fs-exec-host` 并非直接挂在 `ctx.fs` 下的普通 provider，而是由 `tool-fs`（`packages/fs/tool-fs/src/index.ts:3-6` 与 `exec-host.ts:111-119`）在调用带有 `exec.host` 时旁路选择 `ExecHostFiles`。它与本机 `fs-local` 共享同一套 `fileOperations` 业务规则（行号切分、文本编辑、基础版本检查保持一致）；但需要留意，跨两次运行的操作（如 `patchText` / `moveFile`，见 `fs-exec-host/src/index.ts:180-183`）在读入校验与真正提交之间不持跨网锁，存在并发修改漏检窗口。
 

@@ -26,68 +26,58 @@
 
 ---
 
-## 11.2 应该怎么设计：三层隔离与协作体系
+## 11.2 应该怎么设计：管住谁能看见谁、停谁连带停谁、多人怎么抢同一张任务表
 
-DeepSeek Harness 用三块严密咬合的积木搭起了多 Agent 架构：
+同样先不塞内部类名和文件路径，我们用三块大白话积木把多 Agent 协作的边界理清楚：
 
-### 积木 1：统一作用域原语（`dsh-scope`）
+1. **作用域隔离：管住工具与事件“谁能看见谁”**。
+   给每个 Agent 或共享配置贴一个不透明的身份标签；只有显式绑定了父子关系的标签才形成可见层级（只允许绑定一次、强制防成环、只有最初绑定方才能改绑）。发出作用域事件时，**只沿这套标签父链向上匹配**——外层或全局监听器能看到下属活动，同级兄弟分支之间完全隔离，外层自己的事件也不会往下灌。这里必须特别分清一件事：**“作用域父链”和“子代理委派树”是两张不同的图**——派生出一个子代理时，并不会自动把委派它的父代理绑成它的作用域父节点（作用域父链用于共享配置世代这类显式挂载，而委派血缘由下一块独立维护）。
 
-- 每个作用域由一个不透明对象身份 **`ScopeKey`** 标识。每个 Agent 实例在构造时经 `createScope(loopCtx, this)`（`packages/core/agent-loop/src/agent.ts:146`）获得自己的带标签上下文——**注意：创建 Agent 时并不会自动把委派它的父 Agent 设为 scope parent**；
-- **显式单向无环父链**：只有显式调用 `bindScopeParent(key, parent)`（或通过 `createScope(..., parent)`）才会建立父链（例如子代理继承某个 agent preset 时，绑定的是该 preset 的 `generation.key`，见 `packages/preset/agent-preset-registry/src/index.ts:309-310,341-353`）。`bindScopeParent` 只允许绑定一次并强制检测成环；只有原始绑定方拿到的唯一 `ScopeParentBinding` 才有权 `rebind`；
-- **分层遮蔽与单向事件路由**：
-  - `ScopedLayers` 维护全局层与惰性精确作用域层，`merge()` 沿已绑定的 scope 父链物化并让最近作用域覆盖外层；
-  - `scopeTarget(base, key)` 生成事件分发载体：无标签的全局监听器正常放行；**带标签监听器只有当它的标签等于分发键或其 scope 祖先时才接收**——事件沿显式 scope 父链向上传播，绝不向下或跨分支泄漏。
+2. **委派树管理：管住“停谁连带停谁”**。
+   主代理派生出来的子代理与孙子代理，由专门的管理器按树根统一记账，记录每条运行记录的树根与委派祖先链：
+   - 停止某个中间子代理时，精准取消并释放它自己和它的所有后代，绝不误伤兄弟子代理或别的树；
+   - 停止整棵树的根节点时，连同那些还在初始化途中、尚未就绪的在途子代理一并叫停；
+   - 子代理的启动与结束通知只路由给所属树根和全局监听器，而“子代理提供方被整体移除”则作为全局通知发给所有人；
+   - 祖先链只在“子代理委派”关系上回溯，一旦碰到用户手工分叉出的普通分支就自动截断，绝不误杀独立对话；若某个祖先已被归档，后代在下一步入口会被直接拦截。
 
-### 积木 2：树根所有权与精确级联取消（`SubagentManager`）
+3. **基于主日志的共享任务板：管住“多人并发怎么抢同一张表”**。
+   共享任务板不放在易失内存里，而是把每次任务变更以完整快照事件追加进主代理（Lead）的持久日志，按树根串行排队执行：
+   - 每次认领或修改必须带上期望版本号做乐观锁检查——别人抢先改过就直接打回，绝不静默覆盖；
+   - 写日志前先跑整张依赖图检查，拒绝自环、重复、缺失或闭环依赖，且前置任务没做完不准认领；
+   - 写完立刻强制刷盘；一旦刷盘未能确认，就明确报错提醒调用方先重读任务板再决定是否重试，绝不盲目重复追加。
 
-- 委派血缘独立于 scope 父链，由 `SubagentManager` 维护：它按树根 `rootOf(caller)` 管理 `ActivationPool`、驻留 `resident` 以及尚在初始化中的 `materializations`，每个 `Activation` 显式记录 `root`、`ancestors`（委派祖先列表，见 `manager.ts:579-582`）、`childId` 和运行资源；
-- 生命周期事件的分发范围按事件语义区分（`packages/subagent/subagent/src/lifecycle.ts:15-27,48-50`）：**`subagent/start` 与 `subagent/end`** 经以树根为 key 的 scoped carrier 发射（只通知所属树根与全局监听器），而 **`subagent/provider-removed`** 不传 `parent` 载体，作为**全局通知**到达所有作用域；每个同步/异步监听器的异常彼此隔离；
-- 取消与停止按“在途物化 vs 驻留子树”精确制导：
-  - 中断单个子代理前先校验 exact live ancestor 与树根，本地子代理调 `agent.cancel({ kind: 'parent' }, { keepInbox: true })`，外部子代理中止 `activation.controller` 并 dispose；
-  - 停止某些会话（`workspace/session-stop`）时，先对其余未托管的运行中子孙逐个 `cancel({ kind: 'parent' })`（单个子级抛错只记警告，绝不阻塞兄弟取消），再调用 `disposeStopped`：
-    - 对已托管的驻留 `Activation`，只要自身 `id` 或 `ancestors` 命中任意被停会话（无论是树根还是中间节点）就一并释放；
-    - 对尚在初始化中的在途 `materializations`，按 `stopped.has(item.root.id)` 判断——即停止树根时一并中止整棵树的在途物化；
-  - 祖先链沿 `origin === 'subagent'` 追溯，遇到普通 fork 自动终止；若某祖先会话已被归档，`agent/pre-step` 直接返回 `{ kind: 'reject' }` 阻止后代继续跑步。
-
-### 积木 3：建立在 Lead 日志上的 CAS + DAG 共享任务板（`Agent Team`）
-
-- Team 绑定到根 Session（Lead）的树，所有任务变更以完整快照 `team/task`（version 2）追加进 Lead Session 日志，`revision` 从 1 连续递增；
-- `TeamJournal.transact`（`packages/team/agent-team/src/journal.ts:15,45`）按 root ID 串行化写入：先校验 **`expectedRevision`**（乐观锁 CAS，陈旧版本立刻报 `TEAM_TASK_STALE_REVISION`）、删除态和 Lead/owner 权限，再校验状态流转与前置依赖是否全部完成（`taskReady`）；
-- 提交前跑 `assertTaskGraphCandidate` 校验整张依赖图，拒绝缺失、重复、自环或闭环依赖；
-- 写入落盘调用 `appendAndFlush`，如果 `flush` 失败则抛出 `TEAM_TASK_PERSISTENCE_UNCONFIRMED`，提示调用方先重读任务板再决定是否重试，绝不盲目重复追加。普通 fork 自动开启新的 Team 根并过滤掉继承来的 Team 状态；`writeScopes` 仅作为提示性重叠警告，不做硬锁。
-
-下面三张图分别把 **Scope 绑定关系**、**Subagent 委派树与取消范围** 以及 **团队任务板提交链** 拆开画清（特别注意前两者是两张不同的图）：
+下面三张图分别把 **作用域绑定关系**、**子代理委派树与停止范围** 以及 **团队任务板提交流程** 拆开画清（特别留意前两张图各自独立，不要混成一张）：
 
 ```mermaid
 flowchart TD
-    G["全局层 (无 scope 标签监听器，始终放行)"]
-    P["Preset Generation Scope (generation.key)"]
-    A1["Agent Scope A\n(bindScopeParent → generation.key)"]
-    A2["Agent Scope B\n(独立 createScope，未绑定 A)"]
+    G["全局层（无作用域标签的监听器，始终放行）"]
+    P["共享配置世代作用域（例如 Preset Generation）"]
+    A1["Agent 作用域 A\n（显式绑定父作用域 → 共享配置世代）"]
+    A2["Agent 作用域 B\n（独立创建，未与 A 绑定父子关系）"]
 
     P --> A1
-    A1 -- "scopeTarget(base, A) 向上匹配\n仅 A、generation.key 与全局监听器可见\nA2 监听器不可见" --> P
+    A1 -- "作用域事件沿父链向上匹配\n仅 A、其显式父作用域与全局监听器可见\n兄弟作用域 B 不可见" --> P
     P -. "无标签全局监听器" .- G
 ```
 
 ```mermaid
 flowchart TD
-    Root["Tree Root (Lead Agent)"] --> SubA["Subagent A\n(root = Root, ancestors = [Root])"]
-    Root --> SubB["Subagent B\n(root = Root, ancestors = [Root])"]
-    SubA --> GrandA["Grandchild A1\n(root = Root, ancestors = [Root, SubA])"]
-    Other["另一棵独立树 Root2\n(或普通 fork 新根)"] -. "完全隔离，互不干扰" .- Root
+    Root["树根（主代理 Lead）"] --> SubA["子代理 A\n（树根 = Lead，祖先链 = [Lead]）"]
+    Root --> SubB["子代理 B\n（树根 = Lead，祖先链 = [Lead]）"]
+    SubA --> GrandA["孙子代理 A1\n（树根 = Lead，祖先链 = [Lead, A]）"]
+    Other["另一棵独立树 Lead2\n（或用户手动普通分叉）"] -. "完全隔离，互不干扰" .- Root
 
-    SubA -- "停止中间节点 SubA：\n取消/释放 SubA + GrandA 驻留资源\n不影响 SubB 与 Root2" --> GrandA
-    Root -- "停止树根 Root：\n同时中止整树在途 materializations\n并释放全树驻留资源" --> SubB
+    SubA -- "停止中间节点 A：\n取消并释放 A + A1 驻留资源\n不影响 B 与 Lead2" --> GrandA
+    Root -- "停止树根 Lead：\n同时中止整树初始化中的在途子代理\n并释放全树驻留资源" --> SubB
 ```
 
 ```mermaid
 flowchart LR
-    C["Lead 或 Teammate\n发起任务变更 (action, expectedRevision)"] --> T["TeamJournal.transact\n按 root ID 串行排队"]
-    T --> V1["1. 校验存在性、expectedRevision (CAS)\n与 deleted / owner 权限"]
-    V1 --> V2["2. 校验状态流转与 taskReady 依赖就绪"]
-    V2 --> V3["3. assertTaskGraphCandidate\n拒绝自环 / 重复 / 缺失 / 成环依赖"]
-    V3 --> F["4. 追加 team/task (revision + 1) 到 Lead 日志并 flush\n(flush 失败抛 TEAM_TASK_PERSISTENCE_UNCONFIRMED)"]
+    C["Lead 或成员发起任务变更\n（动作 + 期望版本号）"] --> T["按树根 ID 串行排队"]
+    T --> V1["1. 校验存在性、版本号乐观锁\n与删除态 / 负责人权限"]
+    V1 --> V2["2. 校验状态流转与前置依赖是否全部完成"]
+    V2 --> V3["3. 依赖图检查\n拒绝自环 / 重复 / 缺失 / 成环依赖"]
+    V3 --> F["4. 以完整快照追加进主会话日志并强制刷盘\n（刷盘未确认则显式报错，提示先重读再重试）"]
 ```
 
 ---
@@ -102,7 +92,7 @@ flowchart LR
 
 ### 11.3.1 作用域父链与事件单向路由：`bindScopeParent` 与 `scopeTarget`
 
-先看 `packages/core/scope/src/index.ts:53-82` 如何防止父链成环并锁死重绑所有权：
+先看 `packages/core/scope/src/index.ts:53-82` 如何防止父链成环并锁死重绑所有权（注意：每个 Agent 在构造时经 `createScope(loopCtx, this)` 获得自己的 `ScopeKey`，`packages/core/agent-loop/src/agent.ts:146` 并未传入委派父 Agent；只有像子代理继承 preset 绑定 `generation.key` 这类显式调用 `bindScopeParent` 的场景才会建立父链，见 `packages/preset/agent-preset-registry/src/index.ts:309-310,341-353`）：
 
 ```ts
 # packages/core/scope/src/index.ts:53-82
@@ -171,7 +161,7 @@ flowchart LR
 
 ### 11.3.2 生命周期广播隔离与精确级联取消：`lifecycle`、`archive-admission` 与 `manager`
 
-当 Lead 派生出 Subagent A 时，`subagent/start` 与 `subagent/end` 经 `createLifecycleEmitter` 传入 `parent` 并挂载在以树根为 key 的 scoped carrier 上发射，而 `subagent/provider-removed` 不传 `parent`（第 48–49 行），直接全局广播；同时函数对每个监听器做独立的同步/异步异常隔离（`packages/subagent/subagent/src/lifecycle.ts:39-62`）：
+当 Lead 派生出 Subagent A 时，`SubagentManager` 在每个驻留 `Activation` 中显式记录 `root` 与委派祖先链 `ancestors`（`packages/subagent/subagent/src/manager.ts:579-582`）。生命周期事件的分发范围由 `createLifecycleEmitter` 区分（`packages/subagent/subagent/src/lifecycle.ts:15-27,39-62`）：`subagent/start` 与 `subagent/end` 传入 `parent` 并挂载在以树根为 key 的 scoped carrier 上发射，而 `subagent/provider-removed` 不传 `parent`（第 48–49 行），直接全局广播；同时函数对每个监听器做独立的同步/异步异常隔离：
 
 ```ts
 # packages/subagent/subagent/src/lifecycle.ts:39-62
@@ -258,7 +248,7 @@ flowchart LR
 
 ### 11.3.3 团队共享任务板：CAS 乐观锁、权限守卫与 DAG 依赖校验
 
-最后看 Subagent B 在 Team 里尝试认领（`claim`）任务板上的一张任务卡片。所有变更在 `TeamJournal.transact` 按 root ID 串行排队后，进入核心状态机（`packages/team/agent-team/src/task-board.ts:126-157`）：
+最后看 Subagent B 在 Team 里尝试认领（`claim`）任务板上的一张任务卡片。所有变更先经 `TeamJournal.transact`（`packages/team/agent-team/src/journal.ts:15,45`）按 root ID 串行排队，再进入核心状态机（`packages/team/agent-team/src/task-board.ts:126-157`）：
 
 ```ts
 # packages/team/agent-team/src/task-board.ts:126-157

@@ -23,37 +23,26 @@
 
 ---
 
-## 10.2 应该怎么设计：根注册表呈现 + 共享流水线 + 有界调度器
+## 10.2 应该怎么设计：让代码当总控，同时关进同一套安全笼子
 
-DeepSeek Harness 把 PTC 做成了一个**一等公民的根工具注册表（`PtcToolRegistry`）**，而不是事后补丁：
+先把具体类名放一边，看看整个方案怎么用四条防线同时拿到“一次编排多工具”的吞吐和“不绕过任何安全约束”的底线：
 
-1. **根注册表决定呈现，绑定不是可直调条目**：
-   - 每个 Agent 的当前作用域（`ScopeKey`，下一章会完整展开作用域链）选择最近的 `ToolRegistry` 根；
-   - 原生根把每个可见工具直接声明给模型；而 `PtcToolRegistry` 对外只声明**唯一保留条目 `run_code`**（位于可过滤能力层之外，不能被工具过滤器误移除），并在系统提示词中自动生成 TypeScript SDK 定义段（`tools:ptc-only` 与 `tools:sdk`）；
-   - 其他注册或引入的工具全都降为**绑定（bindings）**——只能在 `run_code` 的 TypeScript 程序里调用，如果模型企图直接调用绑定名，直接以 `UNKNOWN_TOOL` 失败。
-2. **首次查询按 `ToolStep` 钉死本步声明，执行时复核活跃定义**：
-   - `PtcToolRegistry` 用 `WeakMap<ToolStep, ReadonlyMap<string, ToolDefinition>>` 把每一步的声明绑定集合与第 5 章的 `ToolStep` 绑定在一起（`declaredBindings()`），确保 SDK 渲染与程序执行看到同一份声明清单；
-   - 真正通过 `binding()` 查找到绑定准备执行时（`packages/core/tool-registry-ptc/src/index.ts:200-212`），仍会同时复核当前注册表中的活跃定义与快照对象身份——遵循与原生 `ToolStep` 一致的规则：**本步声明固定，撤销立即生效，同名替换与新增等到下一步**。
-3. **所有绑定子调用全部走共享 `ToolExecutionPipeline` + 受超时约束的调用预算**：
-   - 每次调用绑定函数，在参数校验和排队**之前**就先递增 `++toolCallAttempts`——哪怕反复传错参数也会消耗总额度；当本步配置了有限执行超时（`timeoutMs !== null`）时，预算上限 `maxSubCalls` 由速率上限 `maxSubCallsPerMinute` 与 `timeoutMs` 共同算出，超限即触发 `runController.abort(error)` 终止整段程序并放弃所有排队调用；若未设置超时（`timeoutMs === null`，无 deadline），`maxSubCalls` 为 `Infinity`（见 `ptc.ts:841-842`、`tests/ptc.spec.ts:963`）；
-   - 每个子调用分配唯一身份 `<parentCallId>:ptc:<n>`，参数经过无损 JSON 规范化生成**两份独立副本**（`dispatched` 交给工具体、`logged` 留给日志，防止工具体原地修改参数导致日志与实收不一致）；
-   - 子调用显式携带 `parent: { token: exec.token, host: exec.host }`，无缝继承第 9 章的执行宿主、工作目录以及已批准的执行级沙箱升级。
-4. **有界并发调度 + log-only 审计 + `inspect()` 精选回传**：
-   - 单次 `run_code` 内置有界调度器，维护提交序队列 `pendingQueue` 与结算序队列 `commitQueue`：**只让 `dispatch` 并发重叠，而 `prepare`（含审批）与 `complete` 在有序通道内串行执行**；
-   - 按工具的 `executionMode` 区分 `parallel`（最多 `maxParallelSubCalls` 个，默认 10）和 `exclusive`（等并发池清空并阻塞后续启动直到自己提交完成）；
-   - 每个实际启动的子调用成对写入 `tool/ptc-dispatch-start` 与 `tool/ptc-dispatch`（纯日志审计事件，**`deriveMessages()` 自动忽略，不占模型上下文**）；只有程序显式调用 `inspect()` 选出的值或图片才会放进外层 `run_code` 的结果喂回模型。
+1. **对模型只亮出一个“跑代码”入口，其余工具收进代码 SDK**：不再用原生的扁平工具列表，而是换上一套程序化工具入口——对模型只暴露唯一的 `run_code` 工具，并在系统提示词里附上脚本可调用的 TypeScript 工具函数定义。其余工具全部退居代码内部的绑定函数；如果模型试图绕开 `run_code` 直接按原名点某个工具，当场报错拒绝。
+2. **步初拍死本步工具声明，执行时复核活体状态**：这一步开始时，就把当前可见的工具绑定清单钉死在第 5 章的单步快照上，确保系统提示里的 SDK 和脚本能调到的工具完全一致；真正执行某个绑定时再复核注册表活体身份——依然守住“本步声明固定，步中撤销立即生效，同名替换与新增等到下一步”。
+3. **代码里的每一次工具调用都重新走回共享安全流水线，并加次数熔断**：脚本调用任何绑定工具，都绝不直通底层函数体，而是重新走回第 4 章的审批、守卫和并发流水线，同时继承第 9 章的执行宿主、工作目录与已批准的沙箱上下文。入场先记次数防死循环（在配置了执行超时上限时，超额立刻中止整段脚本），入参规范化后拍两份独立副本，防止工具体原地改参数导致审计日志失真。
+4. **池内区分并行与排他，中间日志只落盘不占模型上下文**：脚本用 `Promise.all` 并发调用多个只读工具时，内置调度器在并发上限内放行重叠执行；遇到排他写操作则等在途调用全部清完再独占运行。每个子调用的起止记录只写进物理日志供 UI 展示和事后排障，**绝不塞进模型上下文**；只有脚本显式调用 `inspect()` 挑出来的精炼汇总，才会作为 `run_code` 的结果喂回模型。
 
 整条执行流如下：
 
 ```mermaid
 flowchart TD
-    M["模型在一步内只看到唯一工具 run_code\n+ 系统提示中的 TypeScript SDK"] --> R["调用 run_code({ code, description })\n经 PtcRuntime 运行 TypeScript 程序"]
-    R --> B["程序调用绑定函数 (如 tools.read(...) / tools.bash(...))\n1. ++toolCallAttempts 预算检查 (超限即 abort 整程序)\n2. 分配 subCallId = parentCallId:ptc:n\n3. 参数双份归一化 (dispatched / logged)\n4. 继承 parent: { token, host }"]
-    B --> Q["有界调度器 (pendingQueue → commitQueue)\nparallel: 最多 maxParallel 个重叠 dispatch\nexclusive: 等池清空并阻塞后续"]
-    Q --> P["复用共享 ToolExecutionPipeline\n有序 prepare (审批/守卫) → 并发 dispatch → 有序 complete"]
-    P --> L["成对写入 tool/ptc-dispatch-start / tool/ptc-dispatch\n(log-only，不进入 deriveMessages)"]
-    P --> V["返回值交回 TypeScript 程序继续编排"]
-    V --> I["仅 inspect() 选中的结果进入外层 run_code 返回值\n反馈给模型进入下一步"]
+    M["模型在一步内只看到唯一工具 run_code\n+ 系统提示中的 TypeScript 工具 SDK"] --> R["调用 run_code({ code, description })\n在受限 TypeScript 运行时里跑脚本"]
+    R --> B["脚本调用工具函数 (如 tools.read(...) / tools.bash(...))\n1. 先记调用次数 (超预算即中止整段脚本)\n2. 分配子调用 ID，参数拍双份独立副本\n3. 继承父调用的执行宿主与沙箱上下文"]
+    B --> Q["内置有界调度器\n并行工具：在上限内重叠执行\n排他工具：等在途清空并独占执行"]
+    Q --> P["重新走回第 4 章共享工具流水线\n有序准备 (审批/守卫) → 执行 → 有序结算"]
+    P --> L["成对写入纯日志审计事件\n（只留磁盘与 UI，不占模型上下文）"]
+    P --> V["返回值交回脚本继续循环 / 过滤汇总"]
+    V --> I["仅 inspect() 显式挑出的汇总结果\n作为 run_code 返回值喂回模型"]
 ```
 
 ---
@@ -163,7 +152,7 @@ flowchart TD
 ```
 
 逐行看透这 29 行守住了哪四道防线：
-1. **第 582–587 行（死循环熔断）**：在参数校验和排队**之前**就先 `++toolCallAttempts`，防止模型写出“反复用非法参数死循环调用”却不计次的漏洞；在有限超时配置下（`timeoutMs !== null`），一旦超过按 `maxSubCallsPerMinute` 与 `timeoutMs` 折算出的 `maxSubCalls`，直接 `runController.abort(error)` 掐断整段程序（当 `timeoutMs === null` 时 `maxSubCalls` 为 `Infinity`，不设总额度截断）；
+1. **第 582–587 行（死循环熔断）**：在参数校验和排队**之前**就先 `++toolCallAttempts`，防止模型写出“反复用非法参数死循环调用”却不计次的漏洞；在有限超时配置下（`timeoutMs !== null`），一旦超过按 `maxSubCallsPerMinute` 与 `timeoutMs` 折算出的 `maxSubCalls`，直接 `runController.abort(error)` 掐断整段程序（当 `timeoutMs === null` 无 deadline 时 `maxSubCalls` 为 `Infinity`，见 `ptc.ts:841-842`、`tests/ptc.spec.ts:963`）；
 2. **第 588–589 行（身份与隔离参数）**：生成形如 `<parentCallId>:ptc:<n>` 的子调用 ID；`jsonNormalizeArgs(rawArgs)` 产生字节完全一致但对象完全分离的 `normalized.dispatched`（交给工具执行）与 `normalized.logged`（留给日志）；
 3. **第 604、607 行（串联第 5 章与第 9 章）**：向下透传同一份 `toolStep` 快照，并通过 `parent: { token: exec.token, host: exec.host }` 把第 9 章的执行宿主、工作目录和已获批的沙箱升级一并继承给子调用；
 4. **第 608 行（取消融合）**：用 `AbortSignal.any([toolSignal, controller.signal])` 把外层取消和本轮程序中止合并进子调用信号。
